@@ -64,13 +64,19 @@ data class CustomCommand(
     val replyText: String
 )
 
+data class ConversationEntry(
+    val role: String, // "user" or "assistant"
+    val text: String,
+    val timestampMs: Long
+)
+
 class AssistantConfig(context: Context) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences("jarvis_assistant_prefs", Context.MODE_PRIVATE)
 
     var assistantName: String
-        get() = prefs.getString("assistant_name", "Bhavish") ?: "Bhavish"
-        set(value) = prefs.edit().putString("assistant_name", value.trim().ifEmpty { "Bhavish" }).apply()
+        get() = prefs.getString("assistant_name", "Chikku") ?: "Chikku"
+        set(value) = prefs.edit().putString("assistant_name", value.trim().ifEmpty { "Chikku" }).apply()
 
     var ownerTitle: String
         get() = prefs.getString("owner_title", "Boss") ?: "Boss"
@@ -100,12 +106,24 @@ class AssistantConfig(context: Context) {
         get() = prefs.getBoolean("continuous_follow_up", true)
         set(value) = prefs.edit().putBoolean("continuous_follow_up", value).apply()
 
+    var screenOffWakeEnabled: Boolean
+        get() = prefs.getBoolean("screen_off_wake_enabled", true)
+        set(value) = prefs.edit().putBoolean("screen_off_wake_enabled", value).apply()
+
     var bubbleSizeDp: Int
         get() = prefs.getInt("bubble_size_dp", 78)
         set(value) = prefs.edit().putInt("bubble_size_dp", value.coerceIn(52, 120)).apply()
 
+    var overlayX: Int
+        get() = prefs.getInt("overlay_x", -1)
+        set(value) = prefs.edit().putInt("overlay_x", value).apply()
+
+    var overlayY: Int
+        get() = prefs.getInt("overlay_y", -1)
+        set(value) = prefs.edit().putInt("overlay_y", value).apply()
+
     var showFloatingBubble: Boolean
-        get() = prefs.getBoolean("show_floating_bubble", true)
+        get() = prefs.getBoolean("show_floating_bubble", false)
         set(value) = prefs.edit().putBoolean("show_floating_bubble", value).apply()
 
     var voicePreset: VoicePreset
@@ -137,8 +155,8 @@ class AssistantConfig(context: Context) {
         set(value) = prefs.edit().putBoolean("wake_word_enabled", value).apply()
 
     var vadSensitivity: Int
-        get() = prefs.getInt("vad_sensitivity", 1100)
-        set(value) = prefs.edit().putInt("vad_sensitivity", value.coerceIn(400, 3500)).apply()
+        get() = prefs.getInt("vad_sensitivity", 850)
+        set(value) = prefs.edit().putInt("vad_sensitivity", value.coerceIn(300, 3500)).apply()
 
     var aiProvider: String
         get() = prefs.getString("ai_provider", "GEMINI") ?: "GEMINI"
@@ -156,6 +174,68 @@ class AssistantConfig(context: Context) {
     var geminiApiKey: String
         get() = prefs.getString("gemini_api_key", "") ?: ""
         set(value) = prefs.edit().putString("gemini_api_key", value.trim()).apply()
+
+    // Personal Memory Vault (Siri-style Personal Context Understanding)
+    fun savePersonalFact(key: String, value: String) {
+        val map = getPersonalFacts().toMutableMap()
+        map[key.trim().lowercase()] = value.trim()
+        val obj = JSONObject()
+        map.forEach { (k, v) -> obj.put(k, v) }
+        prefs.edit().putString("personal_vault_json", obj.toString()).apply()
+    }
+
+    fun getPersonalFacts(): Map<String, String> {
+        val raw = prefs.getString("personal_vault_json", null) ?: return emptyMap()
+        return try {
+            val obj = JSONObject(raw)
+            buildMap {
+                obj.keys().forEach { k -> put(k, obj.getString(k)) }
+            }
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun formatPersonalVaultSummary(): String {
+        val facts = getPersonalFacts()
+        if (facts.isEmpty()) return "none"
+        return facts.entries.joinToString(" | ") { "${it.key}=${it.value}" }
+    }
+
+    // Siri-style Conversation History
+    fun appendConversation(role: String, text: String) {
+        val list = getConversationHistory().toMutableList()
+        list.add(ConversationEntry(role, text, System.currentTimeMillis()))
+        val trimmed = list.takeLast(30)
+        val arr = JSONArray()
+        trimmed.forEach {
+            arr.put(JSONObject().apply {
+                put("role", it.role)
+                put("text", it.text)
+                put("ts", it.timestampMs)
+            })
+        }
+        prefs.edit().putString("conversation_history_json", arr.toString()).apply()
+    }
+
+    fun getConversationHistory(): List<ConversationEntry> {
+        val raw = prefs.getString("conversation_history_json", null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    add(ConversationEntry(o.getString("role"), o.getString("text"), o.optLong("ts")))
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun clearConversationHistory() {
+        prefs.edit().remove("conversation_history_json").apply()
+    }
 
     fun getCustomCommands(): List<CustomCommand> {
         val raw = prefs.getString("custom_commands_json", null) ?: return defaultCustomCommands()

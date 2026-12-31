@@ -124,4 +124,14 @@ class AssistantBrainTest {
         assertTrue(batRes.isSuccess)
         assertTrue(batRes.reply.contains("Battery", ignoreCase = true))
     }
+
+    @Test
+    fun personalMemoryVaultAndAlbumLookupWorkOffline() = runTest {
+        val saveRes = brain.processCommand("remember my aadhaar number is 417412345678")
+        assertTrue(saveRes.isSuccess)
+
+        val findRes = brain.processCommand("find my aadhaar in my album")
+        assertTrue(findRes.isSuccess)
+        assertTrue(findRes.reply.contains("417412345678"))
+    }
 }

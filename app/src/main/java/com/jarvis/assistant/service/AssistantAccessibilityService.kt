@@ -284,6 +284,78 @@ class AssistantAccessibilityService : AccessibilityService() {
             joined.contains("i'm not a robot")
     }
 
+    fun pasteTextIntoFocusedOrIndex(text: String, targetIndex: Int? = null, submitIme: Boolean = false): Boolean {
+        val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        cm.setPrimaryClip(android.content.ClipData.newPlainText("jarvis_input", text))
+
+        val elements = dumpInteractiveElements(55)
+        val targetNode = if (targetIndex != null) {
+            elements.getOrNull(targetIndex)?.node
+        } else {
+            rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                ?: elements.firstOrNull { it.editable }?.node
+        } ?: return false
+
+        targetNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+        clickNodeOrParent(targetNode)
+        val ok = targetNode.performAction(AccessibilityNodeInfo.ACTION_PASTE) ||
+            typeTextInFocusedOrIndex(text, targetIndex, submitIme)
+        if (ok && submitIme && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            targetNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+        }
+        return ok
+    }
+
+    suspend fun captureScreenJpegBase64(): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        if (isSecureUpiPinScreen()) return null
+        return kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+            try {
+                takeScreenshot(
+                    android.view.Display.DEFAULT_DISPLAY,
+                    mainExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: ScreenshotResult) {
+                            val bmp = runCatching {
+                                android.graphics.Bitmap.wrapHardwareBuffer(
+                                    screenshot.hardwareBuffer,
+                                    screenshot.colorSpace
+                                )?.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+                            }.getOrNull()
+                            runCatching { screenshot.hardwareBuffer.close() }
+                            if (bmp == null) {
+                                if (cont.isActive) cont.resumeWith(Result.success(null))
+                                return
+                            }
+                            val maxW = 720f
+                            val scale = (maxW / bmp.width).coerceAtMost(1f)
+                            val scaled = if (scale < 1f) {
+                                android.graphics.Bitmap.createScaledBitmap(
+                                    bmp,
+                                    (bmp.width * scale).toInt(),
+                                    (bmp.height * scale).toInt(),
+                                    true
+                                )
+                            } else bmp
+                            val out = java.io.ByteArrayOutputStream()
+                            scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 65, out)
+                            if (scaled !== bmp) scaled.recycle()
+                            bmp.recycle()
+                            val b64 = android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
+                            if (cont.isActive) cont.resumeWith(Result.success(b64))
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            if (cont.isActive) cont.resumeWith(Result.success(null))
+                        }
+                    }
+                )
+            } catch (_: Exception) {
+                if (cont.isActive) cont.resumeWith(Result.success(null))
+            }
+        }
+    }
+
     fun readScreenSummary(): String {
         val items = dumpInteractiveElements(25)
             .map { it.label() }

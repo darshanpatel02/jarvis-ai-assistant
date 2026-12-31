@@ -37,12 +37,9 @@ import kotlin.math.abs
 
 /**
  * 100% Voice-Only Floating Character Pop-Up + Full-Screen Rainbow Edge Glow.
- * - No text chat or send-message box.
- * - Wakes up on "Hey <Name>", speaks greeting ("Yes Boss, what can I do for you?"),
- *   then automatically listens for voice commands.
- * - Has Start (Speak) and Stop (Complete Close) buttons on the pop-up.
- * - Clicking the Character itself completely closes the pop-up & edge glow.
- * - Saying "close app" stops both the overlay and background services completely.
+ * - Safe bounded screen dragging (Gravity.TOP | Gravity.START) with zero off-screen clipping errors.
+ * - Tapping Character or saying "bas" closes the pop-up cleanly while keeping WakeWordService running.
+ * - Saying "close app" or tapping "Stop" shuts down the overlay & stops assistant completely.
  */
 class AssistantOverlayService : Service() {
 
@@ -103,7 +100,7 @@ class AssistantOverlayService : Service() {
                     shouldDismissPopupAfterSpeak = false
                     serviceScope.launch {
                         delay(200)
-                        closeOverlayCompletely()
+                        closeOverlayOnly()
                     }
                 } else if (pendingListenAfterSpeak && isOverlayVisible) {
                     pendingListenAfterSpeak = false
@@ -114,7 +111,7 @@ class AssistantOverlayService : Service() {
                 }
             }
         }
-        startForeground(102, buildNotification())
+        runCatching { startForeground(102, buildNotification()) }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -124,7 +121,7 @@ class AssistantOverlayService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_HIDE -> {
-                closeOverlayCompletely()
+                closeOverlayOnly()
                 return START_NOT_STICKY
             }
             ACTION_REFRESH_STYLE -> {
@@ -138,7 +135,6 @@ class AssistantOverlayService : Service() {
                 if (!initial.isNullOrBlank()) {
                     handleUserVoiceText(initial)
                 } else {
-                    // Ask "What can I do for you?" then automatically open microphone!
                     val greeting = config.language.wakeGreeting
                     pillCard?.visibility = View.VISIBLE
                     pillTitle?.text = greeting
@@ -170,7 +166,7 @@ class AssistantOverlayService : Service() {
     private fun ensureEdgeGlow(visible: Boolean) {
         if (!visible || !config.edgeGlowEnabled) {
             edgeGlowView?.let {
-                runCatching { windowManager.removeView(it) }
+                if (it.isAttachedToWindow) runCatching { windowManager.removeViewImmediate(it) }
                 edgeGlowView = null
             }
             return
@@ -198,22 +194,23 @@ class AssistantOverlayService : Service() {
         isOverlayVisible = true
         ensureEdgeGlow(true)
 
-        if (hudContainer != null) {
+        if (hudContainer != null && hudContainer?.isAttachedToWindow == true) {
             applyThemeToViews()
             pillCard?.visibility = View.VISIBLE
             return
         }
 
-        val density = resources.displayMetrics.density
+        val dm = resources.displayMetrics
+        val density = dm.density
         val charPx = (config.bubbleSizeDp * density).toInt()
+        val pillWidthPx = (dm.widthPixels * 0.56).toInt()
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL or Gravity.END
-            setPadding(8, 8, 8, 8)
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(4, 4, 4, 4)
         }
 
-        // Voice-Only Floating Status & Start/Stop Pill (NO text chat or send message box)
         pillCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding((14 * density).toInt(), (10 * density).toInt(), (14 * density).toInt(), (10 * density).toInt())
@@ -234,14 +231,13 @@ class AssistantOverlayService : Service() {
         pillCard?.addView(pillTitle)
 
         pillSub = TextView(this).apply {
-            text = "Tap character to close pop-up"
+            text = "Drag character • Tap character to hide"
             setTextColor(Color.parseColor("#64748B"))
             textSize = 11f
             visibility = View.VISIBLE
         }
         pillCard?.addView(pillSub)
 
-        // Yes / No confirmation row for payments / WhatsApp messages
         pillConfirmRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             visibility = View.GONE
@@ -259,7 +255,6 @@ class AssistantOverlayService : Service() {
         }
         pillCard?.addView(pillConfirmRow)
 
-        // Pure Start (Speak) & Stop (Close App) buttons
         pillControlRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, (6 * density).toInt(), 0, 0)
@@ -268,13 +263,13 @@ class AssistantOverlayService : Service() {
                 textSize = 11f
                 setOnClickListener { startListening() }
             }
-            val stopCloseBtn = Button(this@AssistantOverlayService).apply {
-                text = "⏹ Stop"
+            val closePopBtn = Button(this@AssistantOverlayService).apply {
+                text = "✕ Hide"
                 textSize = 11f
-                setOnClickListener { closeEntireAppAndServices() }
+                setOnClickListener { closeOverlayOnly() }
             }
             addView(startSpeakBtn)
-            addView(stopCloseBtn)
+            addView(closePopBtn)
         }
         pillCard?.addView(pillControlRow)
 
@@ -293,15 +288,11 @@ class AssistantOverlayService : Service() {
         }
         pillCard?.addView(stopAgentBtn)
 
-        val pillLp = LinearLayout.LayoutParams(
-            (resources.displayMetrics.widthPixels * 0.56).toInt(),
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply {
+        val pillLp = LinearLayout.LayoutParams(pillWidthPx, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             marginEnd = (6 * density).toInt()
         }
         root.addView(pillCard, pillLp)
 
-        // Character on right: dragging moves it, clicking it completely closes the pop-up!
         characterView = AssistantCharacterView(this).apply {
             bubbleMode = true
             style = config.characterStyle
@@ -312,16 +303,23 @@ class AssistantOverlayService : Service() {
         }
         root.addView(characterView, LinearLayout.LayoutParams(charPx, charPx))
 
+        val totalEstWidth = pillWidthPx + charPx + (24 * density).toInt()
+        val defaultX = (dm.widthPixels - totalEstWidth).coerceAtLeast(10)
+        val defaultY = (dm.heightPixels * 0.25f).toInt()
+        val startX = if (config.overlayX >= 0) config.overlayX.coerceIn(0, (dm.widthPixels - charPx).coerceAtLeast(0)) else defaultX
+        val startY = if (config.overlayY >= 0) config.overlayY.coerceIn(60, (dm.heightPixels - charPx - 120).coerceAtLeast(60)) else defaultY
+
+        // Use TOP | START without FLAG_LAYOUT_NO_LIMITS so dragging stays strictly inside visible screen!
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             overlayWindowType(),
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.END
-            x = (6 * density).toInt()
-            y = (resources.displayMetrics.heightPixels * 0.28f).toInt()
+            gravity = Gravity.TOP or Gravity.START
+            x = startX
+            y = startY
         }
 
         var initX = 0
@@ -329,8 +327,9 @@ class AssistantOverlayService : Service() {
         var tx = 0f
         var ty = 0f
         var dragged = false
+
         characterView?.setOnTouchListener { _, ev ->
-            when (ev.action) {
+            when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     initX = params.x
                     initY = params.y
@@ -340,18 +339,27 @@ class AssistantOverlayService : Service() {
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = (tx - ev.rawX).toInt()
-                    val dy = (ty - ev.rawY).toInt()
-                    if (abs(dx) > 10 || abs(dy) > 10) dragged = true
-                    params.x = (initX + dx).coerceAtLeast(0)
-                    params.y = (initY + dy).coerceAtLeast(40)
-                    runCatching { windowManager.updateViewLayout(root, params) }
+                    val dx = (ev.rawX - tx).toInt()
+                    val dy = (ev.rawY - ty).toInt()
+                    if (abs(dx) > 12 || abs(dy) > 12) dragged = true
+                    val w = root.width.coerceAtLeast(charPx)
+                    val h = root.height.coerceAtLeast(charPx)
+                    val maxX = (dm.widthPixels - w).coerceAtLeast(0)
+                    val maxY = (dm.heightPixels - h - (40 * density).toInt()).coerceAtLeast(60)
+                    params.x = (initX + dx).coerceIn(0, maxX)
+                    params.y = (initY + dy).coerceIn((28 * density).toInt(), maxY)
+                    if (root.isAttachedToWindow) {
+                        runCatching { windowManager.updateViewLayout(root, params) }
+                    }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!dragged) {
-                        // Clicking the character pop-up completely closes the pop-up & app overlay!
-                        closeOverlayCompletely()
+                    if (dragged) {
+                        config.overlayX = params.x
+                        config.overlayY = params.y
+                    } else {
+                        // Clicking the character closes the pop-up cleanly while keeping WakeWordService running!
+                        closeOverlayOnly()
                     }
                     true
                 }
@@ -399,7 +407,7 @@ class AssistantOverlayService : Service() {
                     characterView?.state = AssistantCharacterView.State.IDLE
                     characterView?.actionProp = ActionProp.NONE
                     pillTitle?.text = "Tap 🎙 Start to speak"
-                    pillSub?.text = "Tap character or ⏹ Stop to close"
+                    pillSub?.text = "Tap character to close pop-up"
                     pillControlRow?.visibility = View.VISIBLE
                 }
                 override fun onResults(results: Bundle?) {
@@ -427,6 +435,7 @@ class AssistantOverlayService : Service() {
     }
 
     private fun handleUserVoiceText(text: String) {
+        config.appendConversation("user", text)
         pillCard?.visibility = View.VISIBLE
         pillTitle?.text = "\"$text\""
         pillSub?.visibility = View.GONE
@@ -436,7 +445,7 @@ class AssistantOverlayService : Service() {
             val lower = text.lowercase()
             if (lower.contains("yes") || lower.contains("ha") || lower.contains("ok") ||
                 lower.contains("confirm") || lower.contains("houdu") || lower.contains("kar do") ||
-                lower.contains("हाँ") || lower.contains("हां")
+                lower.contains("continue") || lower.contains("हाँ") || lower.contains("हां")
             ) {
                 executePendingConfirmation(true)
             } else {
@@ -456,6 +465,7 @@ class AssistantOverlayService : Service() {
                 characterView?.actionProp = prop
             }
 
+            config.appendConversation("assistant", result.reply)
             stopAgentBtn?.visibility = View.GONE
             characterView?.actionProp = result.prop
 
@@ -471,7 +481,7 @@ class AssistantOverlayService : Service() {
                 shouldDismissPopupAfterSpeak = true
                 pendingListenAfterSpeak = false
                 pillTitle?.text = result.reply
-                if (tts.isReady) tts.speak(result.reply) else closeOverlayCompletely()
+                if (tts.isReady) tts.speak(result.reply) else closeOverlayOnly()
                 return@launch
             }
 
@@ -514,6 +524,7 @@ class AssistantOverlayService : Service() {
             characterView?.actionProp = ActionProp.LAPTOP
             pillTitle?.text = "Working on it..."
             val message = action.invoke()
+            config.appendConversation("assistant", message)
             stopAgentBtn?.visibility = View.GONE
             SoundEffects.playDoneChime()
             characterView?.actionProp = ActionProp.DONE
@@ -526,15 +537,19 @@ class AssistantOverlayService : Service() {
         }
     }
 
-    private fun closeOverlayCompletely() {
+    /**
+     * Dismisses the visual pop-up & Rainbow Edge Glow while keeping WakeWordService running
+     * in the background so "Hey Chikku" works anytime!
+     */
+    private fun closeOverlayOnly() {
         isOverlayVisible = false
         pendingListenAfterSpeak = false
         runningJob?.cancel()
-        speechRecognizer?.destroy()
+        runCatching { speechRecognizer?.destroy() }
         speechRecognizer = null
         ensureEdgeGlow(false)
         hudContainer?.let {
-            runCatching { windowManager.removeView(it) }
+            if (it.isAttachedToWindow) runCatching { windowManager.removeViewImmediate(it) }
             hudContainer = null
         }
         stopSelf()
@@ -543,7 +558,7 @@ class AssistantOverlayService : Service() {
     private fun closeEntireAppAndServices() {
         stopService(Intent(this, WakeWordService::class.java))
         sendBroadcast(Intent(BROADCAST_CLOSE_APP).setPackage(packageName))
-        closeOverlayCompletely()
+        closeOverlayOnly()
     }
 
     private fun buildNotification(): Notification {
@@ -564,10 +579,10 @@ class AssistantOverlayService : Service() {
         runningJob?.cancel()
         ensureEdgeGlow(false)
         hudContainer?.let {
-            runCatching { windowManager.removeView(it) }
+            if (it.isAttachedToWindow) runCatching { windowManager.removeViewImmediate(it) }
             hudContainer = null
         }
-        speechRecognizer?.destroy()
+        runCatching { speechRecognizer?.destroy() }
         speechRecognizer = null
         tts.shutdown()
         serviceScope.cancel()
