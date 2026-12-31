@@ -1,0 +1,840 @@
+package com.jarvis.assistant
+
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.jarvis.assistant.ai.AssistantBrain
+import com.jarvis.assistant.control.PhoneController
+import com.jarvis.assistant.data.*
+import com.jarvis.assistant.service.AssistantAccessibilityService
+import com.jarvis.assistant.service.AssistantNotificationService
+import com.jarvis.assistant.service.AssistantOverlayService
+import com.jarvis.assistant.service.WakeWordService
+import com.jarvis.assistant.ui.overlay.AssistantCharacterView
+import com.jarvis.assistant.voice.VoiceTtsManager
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    primary = Color(0xFF00E5FF),
+                    secondary = Color(0xFFF472B6),
+                    background = Color(0xFF050814),
+                    surface = Color(0xFF0F172A),
+                    onPrimary = Color.Black,
+                    onBackground = Color.White,
+                    onSurface = Color.White
+                )
+            ) {
+                Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                    AssistantStudioScreen()
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AssistantStudioScreen() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val config = remember { AssistantConfig(context) }
+    val phoneController = remember { PhoneController(context) }
+    val brain = remember { AssistantBrain(context, config) }
+    val installedApps = remember { phoneController.listLaunchableApps() }
+
+    var speakingAnim by remember { mutableStateOf(false) }
+    val tts = remember { VoiceTtsManager(context, config) { speakingAnim = it } }
+    DisposableEffect(Unit) { onDispose { tts.shutdown() } }
+
+    var selectedTab by remember { mutableIntStateOf(0) }
+    var assistantName by remember { mutableStateOf(config.assistantName) }
+    var ownerTitle by remember { mutableStateOf(config.ownerTitle) }
+    var selectedCharacter by remember { mutableStateOf(config.characterStyle) }
+    var customAvatarUri by remember { mutableStateOf(config.customAvatarUri) }
+    var selectedTheme by remember { mutableStateOf(config.hudTheme) }
+    var edgeGlowEnabled by remember { mutableStateOf(config.edgeGlowEnabled) }
+    var continuousFollowUp by remember { mutableStateOf(config.continuousFollowUp) }
+    var bubbleSizeDp by remember { mutableIntStateOf(config.bubbleSizeDp) }
+    var showBubble by remember { mutableStateOf(config.showFloatingBubble) }
+
+    var selectedVoice by remember { mutableStateOf(config.voicePreset) }
+    var selectedSysVoice by remember { mutableStateOf(config.selectedSystemVoiceName) }
+    var pitch by remember { mutableFloatStateOf(config.customPitch) }
+    var speed by remember { mutableFloatStateOf(config.customSpeed) }
+    var selectedLanguage by remember { mutableStateOf(config.language) }
+    var wakeEnabled by remember { mutableStateOf(config.wakeWordEnabled) }
+
+    var aiProvider by remember { mutableStateOf(config.aiProvider) }
+    var apiKey by remember { mutableStateOf(config.geminiApiKey) }
+    var aiBaseUrl by remember { mutableStateOf(config.aiBaseUrl) }
+    var aiModelName by remember { mutableStateOf(config.aiModelName) }
+
+    var customCommands by remember { mutableStateOf(config.getCustomCommands()) }
+    var testCommandText by remember { mutableStateOf("") }
+    var inAppReply by remember { mutableStateOf("Ready to handle everything on your phone, ${config.ownerTitle}.") }
+    var appFilter by remember { mutableStateOf("") }
+
+    var newTrigger by remember { mutableStateOf("") }
+    var newActionType by remember { mutableStateOf("SPEAK") }
+    var newActionTarget by remember { mutableStateOf("") }
+    var newReply by remember { mutableStateOf("") }
+
+    val permLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {}
+
+    val galleryLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            customAvatarUri = uri.toString()
+            config.customAvatarUri = customAvatarUri
+            selectedCharacter = CharacterStyle.CUSTOM
+            config.characterStyle = CharacterStyle.CUSTOM
+        }
+    }
+
+    fun refreshOverlayStyle() {
+        if (Settings.canDrawOverlays(context)) {
+            val i = Intent(context, AssistantOverlayService::class.java).apply {
+                action = AssistantOverlayService.ACTION_REFRESH_STYLE
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(i)
+            else context.startService(i)
+        }
+    }
+
+    val primaryAccent = Color(android.graphics.Color.parseColor(selectedTheme.primaryHex))
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text("$assistantName AI Studio", fontWeight = FontWeight.Bold, color = primaryAccent)
+                        Text(
+                            "${selectedCharacter.displayName} • ${selectedLanguage.nativeName}",
+                            fontSize = 11.5.sp,
+                            color = Color(0xFF94A3B8)
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = {
+                        if (!Settings.canDrawOverlays(context)) {
+                            context.startActivity(
+                                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+                            )
+                        } else {
+                            val i = Intent(context, AssistantOverlayService::class.java).apply {
+                                action = AssistantOverlayService.ACTION_SHOW
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(i)
+                            else context.startService(i)
+                        }
+                    }) {
+                        Icon(Icons.Default.AutoAwesome, contentDescription = "Wake Now", tint = primaryAccent)
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF0B1221))
+            )
+        },
+        bottomBar = {
+            NavigationBar(containerColor = Color(0xFF0B1221)) {
+                val tabs = listOf(
+                    "Home" to Icons.Default.Home,
+                    "Character" to Icons.Default.Face,
+                    "Voice & AI" to Icons.Default.RecordVoiceOver,
+                    "Apps & Setup" to Icons.Default.Apps
+                )
+                tabs.forEachIndexed { idx, (label, icon) ->
+                    NavigationBarItem(
+                        selected = selectedTab == idx,
+                        onClick = { selectedTab = idx },
+                        icon = { Icon(icon, contentDescription = label) },
+                        label = { Text(label, fontSize = 11.sp) }
+                    )
+                }
+            }
+        }
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            when (selectedTab) {
+                0 -> {
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(26.dp))
+                                .background(Brush.verticalGradient(listOf(Color(0xFF141E3A), Color(0xFF080D1B))))
+                                .border(
+                                    2.dp,
+                                    Brush.linearGradient(listOf(Color(0xFFFF2E93), Color(0xFF00E5FF), Color(0xFFA855F7))),
+                                    RoundedCornerShape(26.dp)
+                                )
+                                .padding(18.dp)
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                AndroidView(
+                                    factory = { ctx ->
+                                        AssistantCharacterView(ctx).apply {
+                                            style = selectedCharacter
+                                            hudTheme = selectedTheme
+                                            customAvatarUri = config.customAvatarUri
+                                            state = AssistantCharacterView.State.LISTENING
+                                            actionProp = AssistantCharacterView.ActionProp.HEADPHONES
+                                        }
+                                    },
+                                    update = { view ->
+                                        view.style = selectedCharacter
+                                        view.hudTheme = selectedTheme
+                                        view.customAvatarUri = customAvatarUri
+                                        view.state = if (speakingAnim) {
+                                            AssistantCharacterView.State.SPEAKING
+                                        } else {
+                                            AssistantCharacterView.State.LISTENING
+                                        }
+                                        view.actionProp = if (speakingAnim) {
+                                            AssistantCharacterView.ActionProp.DONE
+                                        } else {
+                                            AssistantCharacterView.ActionProp.HEADPHONES
+                                        }
+                                    },
+                                    modifier = Modifier.size(180.dp)
+                                )
+                                Text(selectedCharacter.displayName, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                                Text(
+                                    "Say \"Hey $assistantName\" for Rainbow Edge Glow + Live Control",
+                                    color = primaryAccent,
+                                    fontSize = 12.sp
+                                )
+                                Spacer(Modifier.height(14.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Button(
+                                        onClick = {
+                                            if (!Settings.canDrawOverlays(context)) {
+                                                context.startActivity(
+                                                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+                                                )
+                                            } else {
+                                                val i = Intent(context, AssistantOverlayService::class.java).apply {
+                                                    action = AssistantOverlayService.ACTION_SHOW
+                                                }
+                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(i)
+                                                else context.startService(i)
+                                            }
+                                        }
+                                    ) {
+                                        Icon(Icons.Default.AutoAwesome, contentDescription = null)
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Wake Overlay")
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            val perms = mutableListOf(
+                                                Manifest.permission.RECORD_AUDIO,
+                                                Manifest.permission.READ_CONTACTS,
+                                                Manifest.permission.CALL_PHONE,
+                                                Manifest.permission.SEND_SMS
+                                            )
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                perms.add(Manifest.permission.POST_NOTIFICATIONS)
+                                            }
+                                            permLauncher.launch(perms.toTypedArray())
+                                            val wakeIntent = Intent(context, WakeWordService::class.java)
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(wakeIntent)
+                                            else context.startService(wakeIntent)
+                                        }
+                                    ) {
+                                        Icon(Icons.Default.Mic, contentDescription = null)
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Wake Listener")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
+                            shape = RoundedCornerShape(18.dp)
+                        ) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("Give $assistantName Any Command", fontWeight = FontWeight.Bold)
+                                Text(inAppReply, fontSize = 13.sp, color = Color(0xFFCBD5E1))
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    OutlinedTextField(
+                                        value = testCommandText,
+                                        onValueChange = { testCommandText = it },
+                                        placeholder = { Text("Type any command in Hindi, Kannada, Gujarati, English...") },
+                                        modifier = Modifier.weight(1f),
+                                        singleLine = true
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    IconButton(
+                                        onClick = {
+                                            val cmd = testCommandText.trim()
+                                            if (cmd.isNotEmpty()) {
+                                                testCommandText = ""
+                                                if (Settings.canDrawOverlays(context)) {
+                                                    val i = Intent(context, AssistantOverlayService::class.java).apply {
+                                                        action = AssistantOverlayService.ACTION_SHOW
+                                                        putExtra(AssistantOverlayService.EXTRA_INITIAL_COMMAND, cmd)
+                                                    }
+                                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(i)
+                                                    else context.startService(i)
+                                                } else {
+                                                    scope.launch {
+                                                        val res = brain.processCommand(cmd) { msg, _ -> inAppReply = msg }
+                                                        inAppReply = res.reply
+                                                        tts.speak(res.reply)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    ) {
+                                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Run", tint = primaryAccent)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                1 -> {
+                    item {
+                        Text("Pick Character (Video Mascot, Anime, Pet, Jarvis, Ultron)", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Spacer(Modifier.height(8.dp))
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            items(CharacterStyle.entries) { style ->
+                                val active = style == selectedCharacter
+                                Column(
+                                    modifier = Modifier
+                                        .width(155.dp)
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .background(if (active) Color(0xFF172542) else Color(0xFF0F172A))
+                                        .border(
+                                            width = if (active) 2.dp else 1.dp,
+                                            color = if (active) primaryAccent else Color(0xFF1E293B),
+                                            shape = RoundedCornerShape(18.dp)
+                                        )
+                                        .clickable {
+                                            if (style == CharacterStyle.CUSTOM && customAvatarUri.isBlank()) {
+                                                galleryLauncher.launch(arrayOf("image/*"))
+                                            } else {
+                                                selectedCharacter = style
+                                                config.characterStyle = style
+                                                refreshOverlayStyle()
+                                            }
+                                        }
+                                        .padding(12.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    val thumbRes = when (style) {
+                                        CharacterStyle.CHIBI_BUDDY -> R.drawable.char_chibi_buddy
+                                        CharacterStyle.ANIME_GIRL -> R.drawable.char_anime_girl
+                                        CharacterStyle.ANIME_BOY -> R.drawable.char_anime_boy
+                                        CharacterStyle.CYBER_PET -> R.drawable.char_cyber_pet
+                                        CharacterStyle.JARVIS -> R.drawable.char_jarvis_core
+                                        CharacterStyle.ULTRON -> R.drawable.char_ultron_core
+                                        CharacterStyle.CUSTOM -> R.drawable.char_chibi_buddy
+                                    }
+                                    Image(
+                                        painter = painterResource(thumbRes),
+                                        contentDescription = style.displayName,
+                                        modifier = Modifier
+                                            .size(84.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFF080E1E))
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                    Text(style.displayName, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                                    Text(style.tagline, fontSize = 10.5.sp, color = Color(0xFF94A3B8))
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        OutlinedButton(
+                            onClick = { galleryLauncher.launch(arrayOf("image/*")) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.Image, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Upload Custom Photo / Anime Character")
+                        }
+                    }
+
+                    item {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
+                            shape = RoundedCornerShape(18.dp)
+                        ) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("Screen Edge Glow & Floating HUD", fontWeight = FontWeight.Bold)
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(HudTheme.entries) { theme ->
+                                        FilterChip(
+                                            selected = theme == selectedTheme,
+                                            onClick = {
+                                                selectedTheme = theme
+                                                config.hudTheme = theme
+                                                refreshOverlayStyle()
+                                            },
+                                            label = { Text(theme.displayName) }
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Full-Screen Rainbow Edge Glow")
+                                    Switch(
+                                        checked = edgeGlowEnabled,
+                                        onCheckedChange = {
+                                            edgeGlowEnabled = it
+                                            config.edgeGlowEnabled = it
+                                            refreshOverlayStyle()
+                                        }
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Keep Floating Character Docked")
+                                    Switch(
+                                        checked = showBubble,
+                                        onCheckedChange = {
+                                            showBubble = it
+                                            config.showFloatingBubble = it
+                                            refreshOverlayStyle()
+                                        }
+                                    )
+                                }
+                                Text("Floating Character Size: ${bubbleSizeDp}dp", fontSize = 13.sp)
+                                Slider(
+                                    value = bubbleSizeDp.toFloat(),
+                                    onValueChange = {
+                                        bubbleSizeDp = it.toInt()
+                                        config.bubbleSizeDp = bubbleSizeDp
+                                    },
+                                    valueRange = 54f..112f
+                                )
+                            }
+                        }
+                    }
+                }
+
+                2 -> {
+                    item {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
+                            shape = RoundedCornerShape(18.dp)
+                        ) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("Identity & Continuous Conversation", fontWeight = FontWeight.Bold)
+                                OutlinedTextField(
+                                    value = assistantName,
+                                    onValueChange = { assistantName = it; config.assistantName = it },
+                                    label = { Text("Assistant Name (Say \"Hey <Name>\")") },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                OutlinedTextField(
+                                    value = ownerTitle,
+                                    onValueChange = { ownerTitle = it; config.ownerTitle = it },
+                                    label = { Text("Call Me (Boss, Owner, Sir, Ma'am...)") },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Follow-Up Listen (\"Say next, or 'bas'\")", fontSize = 13.sp)
+                                    Switch(
+                                        checked = continuousFollowUp,
+                                        onCheckedChange = {
+                                            continuousFollowUp = it
+                                            config.continuousFollowUp = it
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
+                            shape = RoundedCornerShape(18.dp)
+                        ) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("Indian Language", fontWeight = FontWeight.Bold)
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(AssistantLanguage.entries) { lang ->
+                                        FilterChip(
+                                            selected = lang == selectedLanguage,
+                                            onClick = {
+                                                selectedLanguage = lang
+                                                config.language = lang
+                                                tts.applySettings()
+                                            },
+                                            label = { Text("${lang.displayName} (${lang.nativeName})") }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        val systemVoices = remember(selectedLanguage, tts.isReady) {
+                            tts.getAvailableVoicesForCurrentLanguage()
+                        }
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
+                            shape = RoundedCornerShape(18.dp)
+                        ) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("Voice Style (Girl / Boy / Jarvis / Ultron / Pet)", fontWeight = FontWeight.Bold)
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(VoicePreset.entries) { preset ->
+                                        FilterChip(
+                                            selected = preset == selectedVoice,
+                                            onClick = {
+                                                selectedVoice = preset
+                                                config.voicePreset = preset
+                                                pitch = preset.pitch
+                                                speed = preset.speed
+                                                config.customPitch = pitch
+                                                config.customSpeed = speed
+                                                selectedSysVoice = ""
+                                                config.selectedSystemVoiceName = ""
+                                            },
+                                            label = { Text(preset.displayName) }
+                                        )
+                                    }
+                                }
+                                if (systemVoices.isNotEmpty()) {
+                                    Text("Device Installed Voices (${systemVoices.size}):", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        items(systemVoices.take(10)) { v ->
+                                            FilterChip(
+                                                selected = v.name == selectedSysVoice,
+                                                onClick = {
+                                                    selectedSysVoice = v.name
+                                                    config.selectedSystemVoiceName = v.name
+                                                    tts.applySettings()
+                                                },
+                                                label = { Text(v.name.substringAfterLast("-").take(14)) }
+                                            )
+                                        }
+                                    }
+                                }
+                                Text("Pitch: ${"%.2f".format(pitch)}x", fontSize = 13.sp)
+                                Slider(value = pitch, onValueChange = { pitch = it; config.customPitch = it }, valueRange = 0.5f..2.0f)
+                                Text("Speed: ${"%.2f".format(speed)}x", fontSize = 13.sp)
+                                Slider(value = speed, onValueChange = { speed = it; config.customSpeed = it }, valueRange = 0.5f..2.0f)
+                                Button(
+                                    onClick = { tts.speak("Hello $ownerTitle! Main $assistantName hoon, aapke har kaam ke liye taiyar!") }
+                                ) {
+                                    Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Test Voice")
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
+                            shape = RoundedCornerShape(18.dp)
+                        ) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("Autonomous AI Agent Key (Gemini or Groq/OpenAI)", fontWeight = FontWeight.Bold)
+                                Text(
+                                    "Add a free Google Gemini or Groq API key so $assistantName can open Chrome, navigate websites, read screens, and complete multi-step tasks across any APK automatically.",
+                                    fontSize = 12.sp,
+                                    color = Color(0xFF94A3B8)
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    FilterChip(
+                                        selected = aiProvider == "GEMINI",
+                                        onClick = { aiProvider = "GEMINI"; config.aiProvider = "GEMINI" },
+                                        label = { Text("Google Gemini") }
+                                    )
+                                    FilterChip(
+                                        selected = aiProvider == "OPENAI_COMPAT",
+                                        onClick = { aiProvider = "OPENAI_COMPAT"; config.aiProvider = "OPENAI_COMPAT" },
+                                        label = { Text("Groq / OpenAI") }
+                                    )
+                                }
+                                OutlinedTextField(
+                                    value = apiKey,
+                                    onValueChange = { apiKey = it; config.geminiApiKey = it },
+                                    label = { Text("API Key") },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    singleLine = true
+                                )
+                                if (aiProvider == "OPENAI_COMPAT") {
+                                    OutlinedTextField(
+                                        value = aiBaseUrl,
+                                        onValueChange = { aiBaseUrl = it; config.aiBaseUrl = it },
+                                        label = { Text("Endpoint URL") },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        singleLine = true
+                                    )
+                                    OutlinedTextField(
+                                        value = aiModelName,
+                                        onValueChange = { aiModelName = it; config.aiModelName = it },
+                                        label = { Text("Model Name") },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        singleLine = true
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                else -> {
+                    item {
+                        val canDrawOverlay = Settings.canDrawOverlays(context)
+                        val accessibilityReady = AssistantAccessibilityService.isRunning()
+                        val notifReady = AssistantNotificationService.isConnected
+                        val pm = context.getSystemService(PowerManager::class.java)
+                        val batteryIgnored = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
+                            shape = RoundedCornerShape(18.dp)
+                        ) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("Full Phone Access Setup", fontWeight = FontWeight.Bold)
+                                PermissionRow("Edge Glow & Floating Pop-Up", canDrawOverlay) {
+                                    context.startActivity(
+                                        Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+                                    )
+                                }
+                                PermissionRow("Accessibility (Control All APKs)", accessibilityReady) {
+                                    context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                }
+                                PermissionRow("Notification & OTP Reader", notifReady) {
+                                    runCatching {
+                                        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                                    }
+                                }
+                                PermissionRow("Battery Unrestricted (Background)", batteryIgnored) {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))
+                                        )
+                                    }
+                                }
+                                PermissionRow("Set as Default Phone Assistant", false) {
+                                    runCatching { context.startActivity(Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)) }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("Silent Wake-Word Detection")
+                                    Switch(
+                                        checked = wakeEnabled,
+                                        onCheckedChange = { wakeEnabled = it; config.wakeWordEnabled = it }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        val filteredApps = remember(appFilter, installedApps) {
+                            if (appFilter.isBlank()) installedApps.take(24)
+                            else installedApps.filter { it.label.contains(appFilter, true) }.take(24)
+                        }
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
+                            shape = RoundedCornerShape(18.dp)
+                        ) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("All Installed APKs (${installedApps.size} Apps)", fontWeight = FontWeight.Bold)
+                                OutlinedTextField(
+                                    value = appFilter,
+                                    onValueChange = { appFilter = it },
+                                    placeholder = { Text("Search installed apps...") },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    singleLine = true
+                                )
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(filteredApps) { app ->
+                                        AssistChip(
+                                            onClick = { phoneController.openAppByName(app.label) },
+                                            label = { Text(app.label, maxLines = 1) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
+                            shape = RoundedCornerShape(18.dp)
+                        ) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("Custom Voice Commands & Macros", fontWeight = FontWeight.Bold)
+                                customCommands.forEachIndexed { idx, cmd ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text("\"${cmd.triggerPhrase}\" → ${cmd.actionType}", fontWeight = FontWeight.SemiBold, color = primaryAccent, fontSize = 13.sp)
+                                            Text(cmd.replyText, fontSize = 12.sp, color = Color(0xFF94A3B8))
+                                        }
+                                        IconButton(onClick = {
+                                            val updated = customCommands.toMutableList().apply { removeAt(idx) }
+                                            customCommands = updated
+                                            config.saveCustomCommands(updated)
+                                        }) {
+                                            Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Color(0xFFEF4444))
+                                        }
+                                    }
+                                }
+                                OutlinedTextField(
+                                    value = newTrigger,
+                                    onValueChange = { newTrigger = it },
+                                    label = { Text("When I say...") },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    items(listOf("SPEAK", "OPEN_APP", "OPEN_SEARCH", "FLASHLIGHT_ON", "SCROLL_DOWN")) { type ->
+                                        FilterChip(
+                                            selected = newActionType == type,
+                                            onClick = { newActionType = type },
+                                            label = { Text(type, fontSize = 11.sp) }
+                                        )
+                                    }
+                                }
+                                if (newActionType == "OPEN_APP" || newActionType == "OPEN_SEARCH") {
+                                    OutlinedTextField(
+                                        value = newActionTarget,
+                                        onValueChange = { newActionTarget = it },
+                                        label = { Text(if (newActionType == "OPEN_APP") "App Name (e.g. Instagram)" else "Google Search Query") },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                }
+                                OutlinedTextField(
+                                    value = newReply,
+                                    onValueChange = { newReply = it },
+                                    label = { Text("Assistant replies...") },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Button(
+                                    onClick = {
+                                        if (newTrigger.isNotBlank() && newReply.isNotBlank()) {
+                                            val updated = customCommands + CustomCommand(
+                                                triggerPhrase = newTrigger.trim(),
+                                                actionType = newActionType,
+                                                actionTarget = newActionTarget.trim(),
+                                                replyText = newReply.trim()
+                                            )
+                                            customCommands = updated
+                                            config.saveCustomCommands(updated)
+                                            newTrigger = ""
+                                            newActionTarget = ""
+                                            newReply = ""
+                                        }
+                                    }
+                                ) {
+                                    Text("Save Custom Command")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun PermissionRow(title: String, granted: Boolean, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(title, modifier = Modifier.weight(1f), fontSize = 13.5.sp)
+        TextButton(onClick = onClick) {
+            Text(
+                if (granted) "Enabled" else "Enable",
+                color = if (granted) Color(0xFF22C55E) else Color(0xFFF59E0B),
+                fontWeight = FontWeight.SemiBold
+            )
+        }
+    }
+}

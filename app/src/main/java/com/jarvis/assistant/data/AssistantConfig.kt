@@ -1,0 +1,208 @@
+package com.jarvis.assistant.data
+
+import android.content.Context
+import android.content.SharedPreferences
+import org.json.JSONArray
+import org.json.JSONObject
+
+enum class CharacterStyle(val displayName: String, val tagline: String, val defaultAccentHex: String) {
+    CHIBI_BUDDY("Chibi Buddy (Video)", "Cute dumpling mascot with headphones, laptop & chat props", "#FF6B8B"),
+    ANIME_GIRL("Anime Girl (Sakura)", "Cyber headphones, sakura glow & live props", "#F472B6"),
+    ANIME_BOY("Anime Boy (Kai)", "Spiky tech hair, holo visor & live props", "#00E5FF"),
+    CYBER_PET("Cyber Pet (Nova)", "Adorable glowing holo-fox companion", "#38BDF8"),
+    JARVIS("Jarvis Core", "Iron-Man style cyan holographic HUD", "#00E5FF"),
+    ULTRON("Ultron Prime", "Titanium sentinel with crimson neural eyes", "#EF4444"),
+    CUSTOM("Custom Image", "Use your own photo or anime character", "#A855F7")
+}
+
+enum class VoicePreset(
+    val displayName: String,
+    val pitch: Float,
+    val speed: Float,
+    val preferFemale: Boolean?,
+    val description: String
+) {
+    GIRL("Girl / Sakura", 1.22f, 1.04f, true, "Natural expressive female voice"),
+    BOY("Boy / Bhavish", 0.96f, 1.05f, false, "Friendly energetic male voice"),
+    JARVIS("Jarvis (Deep)", 0.84f, 0.98f, false, "Calm, intelligent AI voice"),
+    ULTRON("Ultron (Robotic)", 0.68f, 0.92f, false, "Deep commanding resonant voice"),
+    PET("Pet / Chibi", 1.48f, 1.12f, true, "Cheerful playful companion voice")
+}
+
+enum class HudTheme(val displayName: String, val primaryHex: String, val secondaryHex: String) {
+    RAINBOW_EDGE("Rainbow Edge (Video)", "#FF4D8D", "#00E5FF"),
+    AURORA_PINK("Sakura Cyber", "#F472B6", "#00E5FF"),
+    JARVIS_CYAN("Jarvis Arc", "#00E5FF", "#3B82F6"),
+    ULTRON_RED("Ultron Crimson", "#EF4444", "#F97316"),
+    EMERALD_MATRIX("Emerald Matrix", "#10B981", "#06B6D4"),
+    ROYAL_GOLD("Stark Gold", "#FACC15", "#F97316")
+}
+
+enum class AssistantLanguage(
+    val code: String,
+    val displayName: String,
+    val nativeName: String,
+    val yesPrompt: String,
+    val listeningLabel: String,
+    val followUpHint: String
+) {
+    ENGLISH_IN("en-IN", "English (India)", "English", "Okay Boss!", "Listening...", "Say the next thing, or \"stop\""),
+    HINDI("hi-IN", "Hindi", "हिन्दी", "ठीक है बॉस!", "सुन रहा हूँ...", "अगला काम बोलो, या \"बस\""),
+    KANNADA("kn-IN", "Kannada", "ಕನ್ನಡ", "ಸರಿ ಬಾಸ್!", "ಕೇಳುತ್ತಿದ್ದೇನೆ...", "ಮುಂದಿನ ಕೆಲಸ ಹೇಳಿ, ಅಥವಾ \"ಸಾಕು\""),
+    GUJARATI("gu-IN", "Gujarati", "ગુજરાતી", "બરાબર બોસ!", "સાંભળી રહ્યો છું...", "આગળનું કામ કહો, અથવા \"બસ\""),
+    TAMIL("ta-IN", "Tamil", "தமிழ்", "சரி பாஸ்!", "கேட்கிறேன்...", "அடுத்த வேலையைச் சொல்லுங்கள்"),
+    TELUGU("te-IN", "Telugu", "తెలుగు", "సరే బాస్!", "వింటున్నాను...", "తర్వాతి పని చెప్పండి"),
+    MARATHI("mr-IN", "Marathi", "मराठी", "ठीक आहे बॉस!", "ऐकत आहे...", "पुढचे काम सांगा, किंवा \"बस\""),
+    BENGALI("bn-IN", "Bengali", "বাংলা", "ঠিক আছে বস!", "শুনছি...", "পরের কাজ বলুন, বা \"ব্যস\"")
+}
+
+data class CustomCommand(
+    val triggerPhrase: String,
+    val actionType: String,
+    val actionTarget: String,
+    val replyText: String
+)
+
+class AssistantConfig(context: Context) {
+    private val prefs: SharedPreferences =
+        context.getSharedPreferences("jarvis_assistant_prefs", Context.MODE_PRIVATE)
+
+    var assistantName: String
+        get() = prefs.getString("assistant_name", "Bhavish") ?: "Bhavish"
+        set(value) = prefs.edit().putString("assistant_name", value.trim().ifEmpty { "Bhavish" }).apply()
+
+    var ownerTitle: String
+        get() = prefs.getString("owner_title", "Boss") ?: "Boss"
+        set(value) = prefs.edit().putString("owner_title", value.trim().ifEmpty { "Boss" }).apply()
+
+    var characterStyle: CharacterStyle
+        get() = CharacterStyle.entries.find {
+            it.name == prefs.getString("character_style", CharacterStyle.CHIBI_BUDDY.name)
+        } ?: CharacterStyle.CHIBI_BUDDY
+        set(value) = prefs.edit().putString("character_style", value.name).apply()
+
+    var customAvatarUri: String
+        get() = prefs.getString("custom_avatar_uri", "") ?: ""
+        set(value) = prefs.edit().putString("custom_avatar_uri", value).apply()
+
+    var hudTheme: HudTheme
+        get() = HudTheme.entries.find {
+            it.name == prefs.getString("hud_theme", HudTheme.RAINBOW_EDGE.name)
+        } ?: HudTheme.RAINBOW_EDGE
+        set(value) = prefs.edit().putString("hud_theme", value.name).apply()
+
+    var edgeGlowEnabled: Boolean
+        get() = prefs.getBoolean("edge_glow_enabled", true)
+        set(value) = prefs.edit().putBoolean("edge_glow_enabled", value).apply()
+
+    var continuousFollowUp: Boolean
+        get() = prefs.getBoolean("continuous_follow_up", true)
+        set(value) = prefs.edit().putBoolean("continuous_follow_up", value).apply()
+
+    var bubbleSizeDp: Int
+        get() = prefs.getInt("bubble_size_dp", 78)
+        set(value) = prefs.edit().putInt("bubble_size_dp", value.coerceIn(52, 120)).apply()
+
+    var showFloatingBubble: Boolean
+        get() = prefs.getBoolean("show_floating_bubble", true)
+        set(value) = prefs.edit().putBoolean("show_floating_bubble", value).apply()
+
+    var voicePreset: VoicePreset
+        get() = VoicePreset.entries.find {
+            it.name == prefs.getString("voice_preset", VoicePreset.GIRL.name)
+        } ?: VoicePreset.GIRL
+        set(value) = prefs.edit().putString("voice_preset", value.name).apply()
+
+    var selectedSystemVoiceName: String
+        get() = prefs.getString("selected_tts_voice", "") ?: ""
+        set(value) = prefs.edit().putString("selected_tts_voice", value).apply()
+
+    var customPitch: Float
+        get() = prefs.getFloat("custom_pitch", voicePreset.pitch)
+        set(value) = prefs.edit().putFloat("custom_pitch", value.coerceIn(0.5f, 2.0f)).apply()
+
+    var customSpeed: Float
+        get() = prefs.getFloat("custom_speed", voicePreset.speed)
+        set(value) = prefs.edit().putFloat("custom_speed", value.coerceIn(0.5f, 2.0f)).apply()
+
+    var language: AssistantLanguage
+        get() = AssistantLanguage.entries.find {
+            it.code == prefs.getString("language_code", AssistantLanguage.HINDI.code)
+        } ?: AssistantLanguage.HINDI
+        set(value) = prefs.edit().putString("language_code", value.code).apply()
+
+    var wakeWordEnabled: Boolean
+        get() = prefs.getBoolean("wake_word_enabled", true)
+        set(value) = prefs.edit().putBoolean("wake_word_enabled", value).apply()
+
+    var vadSensitivity: Int
+        get() = prefs.getInt("vad_sensitivity", 1100)
+        set(value) = prefs.edit().putInt("vad_sensitivity", value.coerceIn(400, 3500)).apply()
+
+    var aiProvider: String
+        get() = prefs.getString("ai_provider", "GEMINI") ?: "GEMINI"
+        set(value) = prefs.edit().putString("ai_provider", value).apply()
+
+    var aiBaseUrl: String
+        get() = prefs.getString("ai_base_url", "https://api.groq.com/openai/v1/chat/completions")
+            ?: "https://api.groq.com/openai/v1/chat/completions"
+        set(value) = prefs.edit().putString("ai_base_url", value.trim()).apply()
+
+    var aiModelName: String
+        get() = prefs.getString("ai_model_name", "llama-3.3-70b-versatile") ?: "llama-3.3-70b-versatile"
+        set(value) = prefs.edit().putString("ai_model_name", value.trim()).apply()
+
+    var geminiApiKey: String
+        get() = prefs.getString("gemini_api_key", "") ?: ""
+        set(value) = prefs.edit().putString("gemini_api_key", value.trim()).apply()
+
+    fun getCustomCommands(): List<CustomCommand> {
+        val raw = prefs.getString("custom_commands_json", null) ?: return defaultCustomCommands()
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    add(
+                        CustomCommand(
+                            triggerPhrase = obj.getString("trigger"),
+                            actionType = obj.getString("actionType"),
+                            actionTarget = obj.optString("actionTarget", ""),
+                            replyText = obj.optString("replyText", "")
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+            defaultCustomCommands()
+        }
+    }
+
+    fun saveCustomCommands(commands: List<CustomCommand>) {
+        val arr = JSONArray()
+        commands.forEach { cmd ->
+            arr.put(JSONObject().apply {
+                put("trigger", cmd.triggerPhrase)
+                put("actionType", cmd.actionType)
+                put("actionTarget", cmd.actionTarget)
+                put("replyText", cmd.replyText)
+            })
+        }
+        prefs.edit().putString("custom_commands_json", arr.toString()).apply()
+    }
+
+    private fun defaultCustomCommands(): List<CustomCommand> = listOf(
+        CustomCommand(
+            triggerPhrase = "good night",
+            actionType = "SPEAK",
+            actionTarget = "",
+            replyText = "Good night Boss! I am standing by whenever you call me."
+        ),
+        CustomCommand(
+            triggerPhrase = "torch on",
+            actionType = "FLASHLIGHT_ON",
+            actionTarget = "",
+            replyText = "Flashlight turned on, Boss."
+        )
+    )
+}

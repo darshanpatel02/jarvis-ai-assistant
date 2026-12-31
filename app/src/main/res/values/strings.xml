@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Jarvis AI Assistant</string>
+    <string name="accessibility_service_label">Jarvis AI Phone Control</string>
+    <string name="accessibility_service_description">Allows your personal AI assistant to open apps, tap buttons, scroll, type text, and control your phone by voice.</string>
+</resources>
