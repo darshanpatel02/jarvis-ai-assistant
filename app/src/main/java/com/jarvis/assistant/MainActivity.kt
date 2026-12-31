@@ -1,6 +1,7 @@
 package com.jarvis.assistant
 
 import android.Manifest
+import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -46,6 +47,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.jarvis.assistant.ai.AssistantBrain
 import com.jarvis.assistant.control.PhoneController
 import com.jarvis.assistant.data.*
 import com.jarvis.assistant.service.AssistantAccessibilityService
@@ -54,6 +56,8 @@ import com.jarvis.assistant.service.AssistantOverlayService
 import com.jarvis.assistant.service.WakeWordService
 import com.jarvis.assistant.ui.overlay.AssistantCharacterView
 import com.jarvis.assistant.voice.VoiceTtsManager
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private var closeReceiver: BroadcastReceiver? = null
@@ -119,6 +123,8 @@ fun AssistantStudioScreen() {
     val lifecycleOwner = LocalLifecycleOwner.current
     val config = remember { AssistantConfig(context) }
     val phoneController = remember { PhoneController(context) }
+    val studioBrain = remember { AssistantBrain(context, config) }
+    val coroutineScope = rememberCoroutineScope()
     val installedApps = remember { phoneController.listLaunchableApps() }
 
     var speakingAnim by remember { mutableStateOf(false) }
@@ -134,6 +140,7 @@ fun AssistantStudioScreen() {
     var edgeGlowEnabled by remember { mutableStateOf(config.edgeGlowEnabled) }
     var continuousFollowUp by remember { mutableStateOf(config.continuousFollowUp) }
     var screenOffWake by remember { mutableStateOf(config.screenOffWakeEnabled) }
+    var announceNotifs by remember { mutableStateOf(config.announceNotificationsEnabled) }
     var bubbleSizeDp by remember { mutableIntStateOf(config.bubbleSizeDp) }
 
     var selectedVoice by remember { mutableStateOf(config.voicePreset) }
@@ -144,7 +151,11 @@ fun AssistantStudioScreen() {
     var wakeEnabled by remember { mutableStateOf(config.wakeWordEnabled) }
 
     var offlineModelInstalled by remember { mutableStateOf(WakeWordService.isOfflineModelInstalled(context)) }
-    var offlineModelStatus by remember { mutableStateOf(if (offlineModelInstalled) "Installed (100% Offline Ready)" else "Not downloaded") }
+    var offlineModelStatus by remember { mutableStateOf(if (offlineModelInstalled) "Installed (100% Offline Ready)" else "Auto-downloading on Start") }
+    var wakeDebugText by remember { mutableStateOf(config.lastWakeDebug) }
+
+    var studioInput by remember { mutableStateOf("") }
+    var studioReply by remember { mutableStateOf("") }
 
     var aiProvider by remember { mutableStateOf(config.aiProvider) }
     var apiKey by remember { mutableStateOf(config.geminiApiKey) }
@@ -154,6 +165,8 @@ fun AssistantStudioScreen() {
     var customCommands by remember { mutableStateOf(config.getCustomCommands()) }
     var recentHistory by remember { mutableStateOf(config.getConversationHistory().reversed().take(10)) }
     var personalFacts by remember { mutableStateOf(config.getPersonalFacts()) }
+    var savedLists by remember { mutableStateOf(config.getLists()) }
+    var savedNotes by remember { mutableStateOf(config.getNotes()) }
     var appFilter by remember { mutableStateOf("") }
 
     var newTrigger by remember { mutableStateOf("") }
@@ -165,6 +178,11 @@ fun AssistantStudioScreen() {
     var canDrawOverlay by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var accessibilityReady by remember { mutableStateOf(AssistantAccessibilityService.isRunning()) }
     var notifReady by remember { mutableStateOf(AssistantNotificationService.isConnected) }
+    var canWriteSettings by remember { mutableStateOf(Settings.System.canWrite(context)) }
+    var dndPolicyGranted by remember {
+        val nm = context.getSystemService(NotificationManager::class.java)
+        mutableStateOf(nm?.isNotificationPolicyAccessGranted == true)
+    }
     var storageAllAccess by remember {
         mutableStateOf(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) Environment.isExternalStorageManager() else true)
     }
@@ -178,13 +196,30 @@ fun AssistantStudioScreen() {
         canDrawOverlay = Settings.canDrawOverlays(context)
         accessibilityReady = AssistantAccessibilityService.isRunning()
         notifReady = AssistantNotificationService.isConnected
+        canWriteSettings = Settings.System.canWrite(context)
+        val nm = context.getSystemService(NotificationManager::class.java)
+        dndPolicyGranted = nm?.isNotificationPolicyAccessGranted == true
         storageAllAccess = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) Environment.isExternalStorageManager() else true
         val pm = context.getSystemService(PowerManager::class.java)
         batteryIgnored = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
         isRunning = WakeWordService.isRunning || AssistantOverlayService.isOverlayVisible
         recentHistory = config.getConversationHistory().reversed().take(10)
         personalFacts = config.getPersonalFacts()
+        savedLists = config.getLists()
+        savedNotes = config.getNotes()
         offlineModelInstalled = WakeWordService.isOfflineModelInstalled(context)
+        if (offlineModelInstalled) offlineModelStatus = "Installed (100% Offline Ready)"
+        wakeDebugText = config.lastWakeDebug
+    }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1500)
+            wakeDebugText = config.lastWakeDebug
+            offlineModelInstalled = WakeWordService.isOfflineModelInstalled(context)
+            if (offlineModelInstalled) offlineModelStatus = "Installed (100% Offline Ready)"
+            isRunning = WakeWordService.isRunning || AssistantOverlayService.isOverlayVisible
+        }
     }
 
     fun startServicesNow() {
@@ -375,6 +410,11 @@ fun AssistantStudioScreen() {
                                     color = if (isRunning) Color(0xFF4ADE80) else primaryAccent,
                                     fontSize = 12.sp
                                 )
+                                Text(
+                                    "Wake Engine: $wakeDebugText",
+                                    color = Color(0xFF94A3B8),
+                                    fontSize = 11.sp
+                                )
                                 Spacer(Modifier.height(14.dp))
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -387,6 +427,12 @@ fun AssistantStudioScreen() {
                                                 Manifest.permission.RECORD_AUDIO,
                                                 Manifest.permission.READ_CONTACTS,
                                                 Manifest.permission.CALL_PHONE,
+                                                Manifest.permission.READ_PHONE_STATE,
+                                                Manifest.permission.ANSWER_PHONE_CALLS,
+                                                Manifest.permission.READ_CALENDAR,
+                                                Manifest.permission.WRITE_CALENDAR,
+                                                Manifest.permission.ACCESS_FINE_LOCATION,
+                                                Manifest.permission.ACCESS_COARSE_LOCATION,
                                                 Manifest.permission.SEND_SMS,
                                                 Manifest.permission.CAMERA
                                             )
@@ -395,6 +441,9 @@ fun AssistantStudioScreen() {
                                                 perms.add(Manifest.permission.READ_MEDIA_IMAGES)
                                             } else {
                                                 perms.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+                                            }
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                                perms.add(Manifest.permission.BLUETOOTH_CONNECT)
                                             }
                                             val missingRuntime = perms.any {
                                                 ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
@@ -467,18 +516,65 @@ fun AssistantStudioScreen() {
                         }
                     }
 
+                    // Silent Standalone App Chat / Type-to-Siri (Pop-up overlay remains pure voice!)
+                    item {
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
+                            shape = RoundedCornerShape(18.dp)
+                        ) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("Type to $assistantName (Standalone AI Studio)", fontWeight = FontWeight.Bold)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedTextField(
+                                        value = studioInput,
+                                        onValueChange = { studioInput = it },
+                                        placeholder = { Text("Ask anything, math, weather, timer, Chrome...") },
+                                        modifier = Modifier.weight(1f),
+                                        singleLine = true
+                                    )
+                                    Button(onClick = {
+                                        val q = studioInput.trim()
+                                        if (q.isNotEmpty()) {
+                                            studioInput = ""
+                                            config.appendConversation("user", q)
+                                            coroutineScope.launch {
+                                                studioReply = "Working..."
+                                                val res = studioBrain.processCommand(q) { step, _ ->
+                                                    studioReply = step
+                                                }
+                                                studioReply = res.reply
+                                                config.appendConversation("assistant", res.reply)
+                                                refreshStatus()
+                                            }
+                                        }
+                                    }) {
+                                        Text("Run")
+                                    }
+                                }
+                                if (studioReply.isNotBlank()) {
+                                    Text(studioReply, fontSize = 12.5.sp, color = primaryAccent)
+                                }
+                            }
+                        }
+                    }
+
                     item {
                         Card(
                             colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
                             shape = RoundedCornerShape(18.dp)
                         ) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("Siri + Jarvis Voice Features", fontWeight = FontWeight.Bold)
-                                Text("• Always-On + Screen-Off Wake: Say \"Hey $assistantName\" anytime", fontSize = 12.sp, color = Color(0xFFCBD5E1))
-                                Text("• Album & Document OCR: \"Find my Aadhaar in my album/documents\"", fontSize = 12.sp, color = Color(0xFFCBD5E1))
-                                Text("• Big Multi-Step Tasks: \"Download Aadhaar from Chrome & copy paste OTP\"", fontSize = 12.sp, color = Color(0xFFCBD5E1))
-                                Text("• Onscreen Awareness: \"What is on my screen?\" / \"Summarize notifications\"", fontSize = 12.sp, color = Color(0xFFCBD5E1))
-                                Text("• Pure Voice Dismiss: Tap character to hide pop-up, or say \"Close app\"", fontSize = 12.sp, color = Color(0xFFCBD5E1))
+                                Text("Complete Siri + Jarvis Android Suite", fontWeight = FontWeight.Bold)
+                                Text("• Wake Anywhere: Say \"Hey Chikki\" / \"Hey Chikku\" in any app or screen off", fontSize = 12.sp, color = Color(0xFFCBD5E1))
+                                Text("• Calls & Inline Reply: Answer/Hang Up, Speaker, WhatsApp Video/Voice, Reply to sender", fontSize = 12.sp, color = Color(0xFFCBD5E1))
+                                Text("• Organization: Named Timers, Reminders (time/contact/place), Calendar, Lists & Notes", fontSize = 12.sp, color = Color(0xFFCBD5E1))
+                                Text("• Math, Units, Weather & Ambient: Bill split, conversions, live weather, rain/ocean audio", fontSize = 12.sp, color = Color(0xFFCBD5E1))
+                                Text("• Album OCR & Vision Agent: Download Aadhaar from Chrome + paste OTP + WhatsApp PDF", fontSize = 12.sp, color = Color(0xFFCBD5E1))
+                                Text("• Hardware & Fun: Show Grid, Brightness/Flashlight %, Parked Car GPS, Lumos/Nox, Dice", fontSize = 12.sp, color = Color(0xFFCBD5E1))
                             }
                         }
                     }
@@ -625,7 +721,7 @@ fun AssistantStudioScreen() {
                                 OutlinedTextField(
                                     value = assistantName,
                                     onValueChange = { assistantName = it; config.assistantName = it },
-                                    label = { Text("Assistant Name (Say \"Hey <Name>\")") },
+                                    label = { Text("Assistant Name (e.g. Chikki or Chikku — both match automatically)") },
                                     modifier = Modifier.fillMaxWidth()
                                 )
                                 OutlinedTextField(
@@ -650,6 +746,17 @@ fun AssistantStudioScreen() {
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
+                                    Text("Announce Incoming Calls & Messages aloud", fontSize = 13.sp)
+                                    Switch(
+                                        checked = announceNotifs,
+                                        onCheckedChange = { announceNotifs = it; config.announceNotificationsEnabled = it }
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
                                     Text("Follow-Up Listen (\"Say next, or 'bas'\")", fontSize = 13.sp)
                                     Switch(
                                         checked = continuousFollowUp,
@@ -659,7 +766,7 @@ fun AssistantStudioScreen() {
                                 HorizontalDivider(color = Color(0xFF1E293B))
                                 Text("100% Offline Wake Model (Vosk ~36 MB)", fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
                                 Text(
-                                    "Status: $offlineModelStatus — enables \"Hey $assistantName\" completely offline even when screen is asleep.",
+                                    "Status: $offlineModelStatus — downloads automatically on Start so \"Hey $assistantName\" works in any background app or screen off.",
                                     fontSize = 12.sp,
                                     color = Color(0xFF94A3B8)
                                 )
@@ -830,11 +937,23 @@ fun AssistantStudioScreen() {
                                         }
                                     }
                                 }
-                                PermissionRow("Battery Unrestricted (Background)", batteryIgnored) {
+                                PermissionRow("Battery Unrestricted (Screen-Off Wake)", batteryIgnored) {
                                     runCatching {
                                         context.startActivity(
                                             Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))
                                         )
+                                    }
+                                }
+                                PermissionRow("Modify System Settings (Brightness %)", canWriteSettings) {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:${context.packageName}"))
+                                        )
+                                    }
+                                }
+                                PermissionRow("Do Not Disturb / Focus Access", dndPolicyGranted) {
+                                    runCatching {
+                                        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
                                     }
                                 }
                                 PermissionRow("Set as Default Phone Assistant", false) {
@@ -855,16 +974,22 @@ fun AssistantStudioScreen() {
                         }
                     }
 
-                    if (personalFacts.isNotEmpty()) {
+                    if (personalFacts.isNotEmpty() || savedLists.isNotEmpty() || savedNotes.isNotEmpty()) {
                         item {
                             Card(
                                 colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
                                 shape = RoundedCornerShape(18.dp)
                             ) {
                                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text("Personal Memory Vault (Siri Context)", fontWeight = FontWeight.Bold)
+                                    Text("Personal Memory, Lists & Notes (Siri Vault)", fontWeight = FontWeight.Bold)
                                     personalFacts.forEach { (k, v) ->
-                                        Text("• $k: $v", fontSize = 12.5.sp, color = Color(0xFFCBD5E1))
+                                        Text("• Memory [$k]: $v", fontSize = 12.5.sp, color = Color(0xFFCBD5E1))
+                                    }
+                                    savedLists.forEach { (listName, itemsList) ->
+                                        Text("• List [$listName]: ${itemsList.joinToString(", ")}", fontSize = 12.5.sp, color = Color(0xFF38BDF8))
+                                    }
+                                    savedNotes.forEach { (title, body) ->
+                                        Text("• Note [$title]: $body", fontSize = 12.5.sp, color = Color(0xFFF472B6))
                                     }
                                 }
                             }

@@ -134,4 +134,78 @@ class AssistantBrainTest {
         assertTrue(findRes.isSuccess)
         assertTrue(findRes.reply.contains("417412345678"))
     }
+
+    @Test
+    fun wakeWordMatcherHandlesChikkiAsrVariantsAndPhonetics() {
+        assertEquals("", WakeWordMatcher.extractWakeRemainder(listOf("hey cheeky"), "Chikku"))
+        assertEquals("open youtube", WakeWordMatcher.extractWakeRemainder(listOf("he chikki open youtube"), "Chikku"))
+        assertEquals("", WakeWordMatcher.extractWakeRemainder(listOf("hey check you"), "Chikki"))
+        assertEquals("play song", WakeWordMatcher.extractWakeRemainder(listOf("हे चिक्की play song"), "Chikku"))
+        assertEquals("", WakeWordMatcher.extractWakeRemainder(listOf("चिक्की"), "Chikku"))
+    }
+
+    @Test
+    fun siriMathUnitsTimezonesAndStumbleRecoveryWorkOffline() = runTest {
+        val split = brain.processCommand("split 1200 by 4")
+        assertTrue(split.reply.contains("300"))
+
+        val pct = brain.processCommand("15% of 2000")
+        assertTrue(pct.reply.contains("300"))
+
+        val math = brain.processCommand("what is 25 * 4 + 10")
+        assertTrue(math.reply.contains("110"))
+
+        val conv = brain.processCommand("convert 100 c to f")
+        assertTrue(conv.reply.contains("212"))
+
+        val tz = brain.processCommand("what time in tokyo")
+        assertTrue(tz.reply.contains("Tokyo", ignoreCase = true))
+
+        val corrected = brain.processCommand("tell time no wait check battery")
+        assertTrue(corrected.reply.contains("Battery", ignoreCase = true))
+    }
+
+    @Test
+    fun siriTimersRemindersListsNotesRelationshipsAndShortcutsWorkEndToEnd() = runTest {
+        val timer = brain.processCommand("set a 5 minute pasta timer")
+        assertTrue(timer.reply.contains("Pasta", ignoreCase = true))
+        assertTrue(brain.processCommand("check timers").reply.contains("Pasta", ignoreCase = true))
+        brain.processCommand("cancel all timers")
+
+        val rem = brain.processCommand("remind me when texting Rahul to send notes")
+        assertTrue(rem.reply.contains("rahul", ignoreCase = true))
+        assertTrue(brain.processCommand("my reminders").reply.contains("send notes", ignoreCase = true))
+
+        brain.processCommand("add milk to groceries list")
+        assertTrue(brain.processCommand("what is on my groceries list").reply.contains("milk"))
+
+        brain.processCommand("create a note saying buy headphones")
+        brain.processCommand("append usb cable to note")
+        val notes = brain.processCommand("read my notes")
+        assertTrue(notes.reply.contains("buy headphones") && notes.reply.contains("usb cable"))
+
+        brain.processCommand("Sarah is my sister")
+        assertEquals("Sarah", config.getPersonalFacts()["sister"])
+
+        val shortcut = brain.processCommand("create shortcut when i say coffee time reply Brewing coffee!")
+        assertTrue(shortcut.reply.contains("shortcut saved", ignoreCase = true))
+        assertEquals("Brewing coffee!", brain.processCommand("coffee time").reply)
+    }
+
+    @Test
+    fun siriEasterEggsStorageAndHistoryClearWorkCleanly() = runTest {
+        val coin = brain.processCommand("flip a coin")
+        assertTrue(coin.reply.contains("Heads") || coin.reply.contains("Tails"))
+
+        val dice = brain.processCommand("roll a dice")
+        assertTrue(dice.reply.contains("rolled"))
+
+        val zero = brain.processCommand("what is 0 divided by 0")
+        assertTrue(zero.reply.contains("Cookie Monster"))
+
+        config.appendConversation("user", "hello")
+        assertFalse(config.getConversationHistory().isEmpty())
+        brain.processCommand("delete my voice history")
+        assertTrue(config.getConversationHistory().isEmpty())
+    }
 }

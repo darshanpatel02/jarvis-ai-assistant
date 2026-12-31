@@ -1,12 +1,18 @@
 package com.jarvis.assistant.ai
 
 import android.content.Context
+import android.content.Intent
 import android.media.AudioManager
+import android.net.Uri
 import android.provider.Settings
 import com.jarvis.assistant.control.PersonalVaultAndOcr
 import com.jarvis.assistant.control.PhoneController
+import com.jarvis.assistant.control.SiriOrganizationManager
 import com.jarvis.assistant.data.AssistantConfig
 import com.jarvis.assistant.data.AssistantLanguage
+import com.jarvis.assistant.data.CustomCommand
+import com.jarvis.assistant.service.AssistantNotificationService
+import com.jarvis.assistant.service.VoiceHudController
 import com.jarvis.assistant.ui.overlay.AssistantCharacterView.ActionProp
 import kotlinx.coroutines.delay
 
@@ -16,6 +22,7 @@ class AssistantBrain(
 ) {
     val phone = PhoneController(context)
     val vaultOcr = PersonalVaultAndOcr(context, config)
+    val org = SiriOrganizationManager(context, config)
     val agentLoop = AgentLoop(context, phone, config)
 
     data class BrainResult(
@@ -35,7 +42,7 @@ class AssistantBrain(
     )
 
     fun normalizeVoiceInput(raw: String): String {
-        var s = raw.trim().lowercase()
+        var s = OfflineTools.resolveMidSentenceCorrections(raw).trim().lowercase()
         val replacements = listOf(
             "यूट्यूब" to "youtube", "यू ट्यूब" to "youtube",
             "व्हाट्सएप" to "whatsapp", "व्हाट्सऐप" to "whatsapp", "वॉट्सऐप" to "whatsapp", "वाट्सऐप" to "whatsapp",
@@ -57,7 +64,7 @@ class AssistantBrain(
             "आवाज कम करो" to "volume down", "वॉल्यूम कम करो" to "volume down",
             "म्यूट करो" to "mute",
             "बैटरी" to "battery", "समय" to "time", "टाइम" to "time", "बजे" to "time",
-            "तारीख" to "date", "फोटो खींचो" to "camera", "सेल्फी" to "camera",
+            "तारीख" to "date", "फोटो खींचो" to "camera", "सेल्फी" to "selfie",
             "रास्ता बताओ" to "navigate to", "नेविगेट" to "navigate to",
             "नीचे स्क्रॉल करो" to "scroll down", "स्क्रॉल डाउन" to "scroll down", "नीचे करो" to "scroll down",
             "ऊपर स्क्रॉल करो" to "scroll up", "स्क्रॉल अप" to "scroll up", "ऊपर करो" to "scroll up",
@@ -73,7 +80,7 @@ class AssistantBrain(
             "पैसे" to "pay", "पे करो" to "pay", "रुपए" to "", "रुपये" to "",
             "आधार कार्ड" to "aadhaar", "आधार" to "aadhaar", "पैन कार्ड" to "pan", "पैन" to "pan",
             "डॉक्यूमेंट" to "document", "फ़ाइल" to "file", "फाइल" to "file",
-            "याद रखो" to "remember", "डाउनलोड" to "download",
+            "याद रखो" to "remember", "डाउनलोड" to "download", "मौसम" to "weather",
             "को" to "ko", "पर" to "on", "में" to "in", "से" to "from",
             "और" to "and", "फिर" to "then",
             "बस" to "bas", "बाय" to "bye", "रुक जाओ" to "stop", "बंद" to "close",
@@ -88,14 +95,19 @@ class AssistantBrain(
                 s = s.replace(src, " $dst ")
             }
         }
-        return s.replace(Regex("""\s+"""), " ").trim()
+        return applyDictationFormatting(s.replace(Regex("""\s+"""), " ").trim())
+    }
+
+    private fun applyDictationFormatting(s: String): String {
+        return s.replace(" new paragraph ", "\n\n")
+            .replace(" new line ", "\n")
     }
 
     suspend fun processCommand(
         rawInput: String,
         onStepProgress: (String, ActionProp) -> Unit = { _, _ -> }
     ): BrainResult {
-        val text = rawInput.trim()
+        val text = OfflineTools.resolveMidSentenceCorrections(rawInput).trim()
         val lower = normalizeVoiceInput(text)
         val owner = config.ownerTitle
 
@@ -134,7 +146,20 @@ class AssistantBrain(
             )
         }
 
-        // Complex multi-step big goals (e.g. "download aadhar from chrome..." / album + OTP) go straight to Autonomous Agent!
+        // Delayed Smart Commands ("turn off flashlight in 5 minutes")
+        val delayMatch = Regex("""(.+?)\s+(?:in|after)\s+(\d+\s+(?:second|seconds|sec|minute|minutes|min|hour|hours|hr)s?)$""").find(lower)
+        if (delayMatch != null && !lower.contains("timer") && !lower.contains("remind")) {
+            val cmdPart = delayMatch.groupValues[1].trim()
+            val durSec = org.parseDurationSeconds(delayMatch.groupValues[2])
+            if (durSec != null && durSec in 2..86400) {
+                val msg = org.scheduleDelayedAction(durSec, cmdPart) {
+                    processSingleCommand(cmdPart, cmdPart, onStepProgress)
+                }
+                return BrainResult("$owner, $msg", prop = ActionProp.CLOCK)
+            }
+        }
+
+        // Complex multi-step big goals go straight to 24-Step Vision Agent
         val isComplexBigGoal = (
             (lower.contains("download") && (lower.contains("chrome") || lower.contains("aadhaar") || lower.contains("pan"))) ||
                 (lower.contains("aadhaar") && lower.contains("album")) ||
@@ -177,8 +202,9 @@ class AssistantBrain(
         onStepProgress: (String, ActionProp) -> Unit
     ): BrainResult {
         val owner = config.ownerTitle
+        val acc = phone.accessibility()
 
-        // 1. Custom User Commands
+        // 1. Custom User Shortcuts & Vocal Shortcuts
         val customMatch = config.getCustomCommands().firstOrNull {
             lower.contains(it.triggerPhrase.lowercase()) || rawText.lowercase().contains(it.triggerPhrase.lowercase())
         }
@@ -192,15 +218,87 @@ class AssistantBrain(
                     onStepProgress("Searching...", ActionProp.LAPTOP)
                     phone.webSearch(customMatch.actionTarget)
                 }
-                "SCROLL_DOWN" -> phone.accessibility()?.scrollScreen(true)
-                "HOME" -> phone.accessibility()?.goHome()
+                "SCROLL_DOWN" -> acc?.scrollScreen(true)
+                "HOME" -> acc?.goHome()
                 "FLASHLIGHT_ON" -> phone.setFlashlight(true)
                 "FLASHLIGHT_OFF" -> phone.setFlashlight(false)
             }
             return BrainResult(reply = customMatch.replyText.ifBlank { config.language.yesPrompt }, prop = ActionProp.DONE)
         }
 
-        // 2. Siri Personal Memory Vault ("remember my aadhaar is 1234..." / "what is my aadhaar?")
+        // 1b. Natural-Language Shortcut Builder ("create shortcut when I say ... open ...")
+        if (lower.startsWith("create shortcut ") || lower.startsWith("create a shortcut ") || lower.contains("when i say ")) {
+            val shortcutRx = Regex("""when i say\s+(.+?)\s+(open|search|reply|say)\s+(.+)""", RegexOption.IGNORE_CASE)
+            val m = shortcutRx.find(rawText) ?: shortcutRx.find(lower)
+            if (m != null) {
+                val trig = m.groupValues[1].trim()
+                val verb = m.groupValues[2].trim().lowercase()
+                val tgt = m.groupValues[3].trim()
+                val actType = when (verb) {
+                    "open" -> "OPEN_APP"
+                    "search" -> "OPEN_SEARCH"
+                    else -> "SPEAK"
+                }
+                val updated = config.getCustomCommands() + CustomCommand(
+                    triggerPhrase = trig,
+                    actionType = actType,
+                    actionTarget = tgt,
+                    replyText = if (actType == "SPEAK") tgt else "Running shortcut $trig, $owner."
+                )
+                config.saveCustomCommands(updated)
+                return BrainResult("$owner, shortcut saved! Say \"$trig\" anytime.", prop = ActionProp.DONE)
+            }
+        }
+
+        // 2. Harry Potter Spells & Siri Easter Eggs
+        if (lower == "lumos" || lower.contains("lumos maxima")) {
+            val (ok, msg) = phone.setFlashlight(true)
+            return BrainResult(if (ok) "Lumos! $msg" else msg, prop = ActionProp.DONE, isSuccess = ok)
+        }
+        if (lower == "nox") {
+            val (ok, msg) = phone.setFlashlight(false)
+            return BrainResult(if (ok) "Nox! Darkness restored." else msg, prop = ActionProp.DONE, isSuccess = ok)
+        }
+        if (lower.startsWith("accio ")) {
+            val app = lower.removePrefix("accio ").trim()
+            val (ok, msg) = phone.openAppByName(app)
+            return BrainResult("Accio $app! $msg", prop = ActionProp.DONE, isSuccess = ok)
+        }
+        OfflineTools.tryEasterEggsAndFun(lower, owner)?.let {
+            return BrainResult(it, prop = ActionProp.DONE)
+        }
+
+        // 3. Siri Voice Control Grid Navigation ("show grid" / "tap 7" / "grid 7")
+        if (lower.contains("show grid") || lower.contains("voice grid") || lower.contains("number grid")) {
+            VoiceHudController.showVoiceGridOverlay()
+            return BrainResult("$owner, grid overlay is active. Say 'tap' followed by any number 1 to 15.", prop = ActionProp.CAMERA)
+        }
+        val tapGridNum = Regex("""^(?:tap|click|grid)\s+(?:number\s+|cell\s+)?(\d{1,2})$""").find(lower)?.groupValues?.get(1)?.toIntOrNull()
+        if (tapGridNum != null && tapGridNum in 1..15) {
+            val ok = VoiceHudController.tapVoiceGridCell(tapGridNum, context)
+            return BrainResult(if (ok) "Tapped grid cell $tapGridNum." else "Enable Accessibility permission to tap grid cell $tapGridNum.", prop = ActionProp.DONE, isSuccess = ok)
+        }
+
+        // 4. Siri Delete Voice History / Whose Phone Is This?
+        if (lower.contains("delete") && (lower.contains("voice history") || lower.contains("history") || lower.contains("conversation"))) {
+            config.clearConversationHistory()
+            return BrainResult("$owner, your voice conversation history has been cleared.", prop = ActionProp.DONE)
+        }
+        if (lower.contains("whose phone is this") || lower.contains("owner info")) {
+            val savedOwner = config.getPersonalFacts()["owner"] ?: config.getPersonalFacts()["name"] ?: owner
+            val emerg = config.getPersonalFacts()["emergency"]
+            val extra = if (!emerg.isNullOrBlank()) " Emergency contact: $emerg." else ""
+            return BrainResult("This phone belongs to $savedOwner.$extra", prop = ActionProp.DONE)
+        }
+
+        // 5. Personal Memory Vault & Family/Work Relationships ("Sarah is my sister" / "remember my ...")
+        val relMatch = Regex("""^([a-zA-Z ]+)\s+is\s+my\s+([a-zA-Z]+)$""").find(lower)
+        if (relMatch != null) {
+            val person = relMatch.groupValues[1].trim().replaceFirstChar { it.uppercase() }
+            val rel = relMatch.groupValues[2].trim().lowercase()
+            config.savePersonalFact(rel, person)
+            return BrainResult("$owner, got it! $person is saved as your $rel.", prop = ActionProp.DONE)
+        }
         if (lower.startsWith("remember ") || lower.contains("remember my ")) {
             val fact = lower.removePrefix("remember ").removePrefix("my ").trim()
             val kv = fact.split(Regex("""\s+(?:is|=|:)\s+"""), limit = 2)
@@ -212,7 +310,118 @@ class AssistantBrain(
             return BrainResult("$owner, saved \"$fact\" to your Personal Memory.", prop = ActionProp.DONE)
         }
 
-        // 3. Offline Album & Documents OCR Lookup (finds Aadhaar/PAN/notes across Albums & Documents!)
+        // 6. Named Simultaneous Timers ("set a 5 min pasta timer", "check timers", "cancel timers")
+        if (lower.contains("cancel all timer") || lower == "cancel timer" || lower == "cancel timers") {
+            return BrainResult("$owner, ${org.cancelAllTimers()}", prop = ActionProp.CLOCK)
+        }
+        if (lower.contains("check timer") || lower.contains("how much time left") || lower == "timers") {
+            return BrainResult("$owner, ${org.getTimersStatus()}", prop = ActionProp.CLOCK)
+        }
+        if (lower.contains("timer")) {
+            val sec = org.parseDurationSeconds(lower)
+            if (sec != null) {
+                val labelMatch = Regex("""\b([a-zA-Z]+)\s+timer\b""").find(lower)?.groupValues?.get(1)
+                    ?.takeIf { it !in listOf("a", "the", "my", "set", "minute", "minutes", "second", "seconds") }
+                val label = labelMatch?.replaceFirstChar { it.uppercase() } ?: "Timer"
+                return BrainResult("$owner, ${org.startNamedTimer(label, sec)}", prop = ActionProp.CLOCK)
+            }
+        }
+
+        // 7. Smart Reminders (Time, Messaging-based, Location-based)
+        if (lower.contains("read reminders") || lower.contains("my reminders") || lower.contains("what are my reminders")) {
+            return BrainResult("$owner, ${org.listRemindersSummary()}", prop = ActionProp.DONE)
+        }
+        if (lower.contains("clear reminders")) {
+            return BrainResult("$owner, ${org.clearAllReminders()}", prop = ActionProp.DONE)
+        }
+        if (lower.startsWith("remind me")) {
+            val msgTrig = Regex("""remind me\s+(?:when\s+(?:texting|messaging|calling)\s+)([a-zA-Z ]+?)\s+(?:to\s+)(.+)""").find(lower)
+            if (msgTrig != null) {
+                return BrainResult(
+                    "$owner, ${org.addReminder(msgTrig.groupValues[2], onContact = msgTrig.groupValues[1])}",
+                    prop = ActionProp.DONE
+                )
+            }
+            val locTrig = Regex("""remind me\s+(?:when i (?:arrive|get|reach|leave)(?: at| to)?\s+)([a-zA-Z ]+?)\s+(?:to\s+)(.+)""").find(lower)
+            if (locTrig != null) {
+                return BrainResult(
+                    "$owner, ${org.addReminder(locTrig.groupValues[2], onPlace = locTrig.groupValues[1])}",
+                    prop = ActionProp.DONE
+                )
+            }
+            val delaySec = org.parseDurationSeconds(lower)
+            val body = lower.removePrefix("remind me").replace(Regex("""in \d+ \w+"""), "").removePrefix("to ").trim()
+            return BrainResult(
+                "$owner, ${org.addReminder(body.ifBlank { rawText }, delaySeconds = delaySec)}",
+                prop = ActionProp.CLOCK
+            )
+        }
+
+        // 8. Lists & Notes / Journal
+        val listAdd = Regex("""add\s+(.+?)\s+to\s+(?:my\s+)?([a-zA-Z\- ]+?)\s+list""").find(lower)
+        if (listAdd != null) {
+            val item = listAdd.groupValues[1].trim()
+            val listName = listAdd.groupValues[2].trim()
+            config.addListItem(listName, item)
+            return BrainResult("$owner, added \"$item\" to your $listName list.", prop = ActionProp.DONE)
+        }
+        val listRead = Regex("""(?:what is on|read|show)\s+(?:my\s+)?([a-zA-Z\- ]+?)\s+list""").find(lower)
+        if (listRead != null) {
+            val listName = listRead.groupValues[1].trim().lowercase()
+            val items = config.getLists()[listName].orEmpty()
+            return if (items.isEmpty()) BrainResult("$owner, your $listName list is empty.", prop = ActionProp.DONE)
+            else BrainResult("$owner, your $listName list has: ${items.joinToString(", ")}.", prop = ActionProp.DONE)
+        }
+        if (lower.startsWith("create a note") || lower.startsWith("create note") || lower.startsWith("take a note") || lower.startsWith("journal ")) {
+            val body = lower
+                .removePrefix("create a note").removePrefix("create note")
+                .removePrefix("take a note").removePrefix("journal")
+                .removePrefix("saying").trim()
+            if (body.isNotEmpty()) {
+                config.saveNote("Voice Note", body, append = false)
+                return BrainResult("$owner, saved note: \"$body\".", prop = ActionProp.DONE)
+            }
+        }
+        val appendNote = Regex("""append\s+(.+?)\s+to\s+(?:my\s+)?note""").find(lower)
+        if (appendNote != null) {
+            val body = appendNote.groupValues[1].trim()
+            config.saveNote("Voice Note", body, append = true)
+            return BrainResult("$owner, appended \"$body\" to your Voice Note.", prop = ActionProp.DONE)
+        }
+        if (lower.contains("read my notes") || lower == "my notes") {
+            val notes = config.getNotes()
+            if (notes.isEmpty()) return BrainResult("$owner, you have no saved notes yet.", prop = ActionProp.DONE)
+            return BrainResult(notes.entries.joinToString(". ") { "${it.key}: ${it.value}" }, prop = ActionProp.DONE)
+        }
+
+        // 9. Math, Tip, Bill Split & Unit/Currency/Timezone Conversions
+        OfflineTools.tryEvaluateMathAndSplit(lower)?.let {
+            return BrainResult("$owner, $it", prop = ActionProp.DONE)
+        }
+        OfflineTools.tryUnitOrTimezoneConversion(lower)?.let {
+            return BrainResult("$owner, $it", prop = ActionProp.CLOCK)
+        }
+
+        // 10. Live Weather, Dictionary & Ambient Sounds
+        if (lower.contains("weather") || lower.contains("temperature") || lower.contains("air quality")) {
+            val city = Regex("""(?:in|at|for)\s+([a-zA-Z ]+)$""").find(lower)?.groupValues?.get(1)?.trim() ?: ""
+            onStepProgress("Checking live weather...", ActionProp.CAMERA)
+            return BrainResult("$owner, ${OfflineTools.fetchLiveWeather(city)}", prop = ActionProp.DONE)
+        }
+        if (lower.startsWith("define ") || lower.startsWith("meaning of ")) {
+            val word = lower.removePrefix("define ").removePrefix("meaning of ").trim()
+            return BrainResult(OfflineTools.fetchWordDefinition(word), prop = ActionProp.DONE)
+        }
+        if (lower.contains("stop ambient") || lower.contains("stop rain") || lower.contains("stop white noise")) {
+            return BrainResult("$owner, ${org.stopAmbientSound()}", prop = ActionProp.DONE)
+        }
+        if ((lower.contains("play") || lower.contains("start")) &&
+            (lower.contains("rain sound") || lower.contains("white noise") || lower.contains("ocean sound") || lower.contains("ambient sound"))
+        ) {
+            return BrainResult("$owner, ${org.startAmbientSound(lower)}", prop = ActionProp.HEADPHONES)
+        }
+
+        // 11. Offline Album & Documents OCR Lookup (finds Aadhaar/PAN/notes across Albums & Documents!)
         if (!lower.contains("whatsapp") && !lower.contains("bhej") && !lower.contains("send") && !lower.contains("share") &&
             (lower.contains("find") || lower.contains("check") || lower.contains("get") ||
                 lower.contains("what is my") || lower.contains("scan") || lower.contains("album") ||
@@ -238,13 +447,49 @@ class AssistantBrain(
             }
         }
 
-        // 4. Siri Onscreen Awareness & Visual Intelligence ("what is on my screen?" / "summarize this page")
+        // 12. Parked Car GPS & Share Live Location
+        if (lower.contains("i parked here") || lower.contains("save parked") || lower.contains("remember where i parked")) {
+            return BrainResult("$owner, ${phone.saveParkedCarPin(config)}", prop = ActionProp.DONE)
+        }
+        if (lower.contains("where did i park") || lower.contains("find my car") || lower.contains("parked car")) {
+            return BrainResult("$owner, ${phone.findParkedCar(config)}", prop = ActionProp.LAPTOP)
+        }
+        if (lower.contains("share my location") || lower == "where am i") {
+            val link = phone.getCurrentLocationShareLink()
+                ?: return BrainResult("$owner, enable Location permission in Apps & Setup first.", prop = ActionProp.DONE, isSuccess = false)
+            return BrainResult("$owner, your current GPS location link is: $link", prop = ActionProp.DONE)
+        }
+
+        // 13. Calendar (Schedule, Availability Check, Event Creation)
+        if (lower.contains("am i free") || lower.contains("calendar conflict") || lower.contains("schedule free")) {
+            val hm = Regex("""(\d{1,2})(?::(\d{2}))?\s*(am|pm)?""").find(lower)
+            var hr = hm?.groupValues?.get(1)?.toIntOrNull() ?: 15
+            val min = hm?.groupValues?.get(2)?.toIntOrNull() ?: 0
+            if (hm?.groupValues?.get(3) == "pm" && hr < 12) hr += 12
+            return BrainResult("$owner, ${phone.checkCalendarAvailability(hr, min, lower.contains("tomorrow"))}", prop = ActionProp.CLOCK)
+        }
+        if (lower.contains("calendar") || lower.contains("schedule")) {
+            if (lower.contains("schedule ") || lower.contains("add event") || lower.contains("meeting")) {
+                val hm = Regex("""(\d{1,2})(?::(\d{2}))?\s*(am|pm)?""").find(lower)
+                var hr = hm?.groupValues?.get(1)?.toIntOrNull() ?: 15
+                val min = hm?.groupValues?.get(2)?.toIntOrNull() ?: 0
+                if (hm?.groupValues?.get(3) == "pm" && hr < 12) hr += 12
+                return BrainResult("$owner, ${phone.scheduleCalendarEvent(rawText, hr, min, lower.contains("tomorrow"))}", prop = ActionProp.CLOCK)
+            }
+            return BrainResult("$owner, ${phone.getCalendarEventsSummary(lower.contains("tomorrow"))}", prop = ActionProp.CLOCK)
+        }
+
+        // 14. Siri Onscreen Awareness & Webpage Reader ("what is on my screen?" / "read this page aloud")
+        if (lower.contains("read this page") || lower.contains("read page") || lower.contains("read aloud") || lower.contains("read article")) {
+            onStepProgress("Reading webpage aloud...", ActionProp.CAMERA)
+            val pageText = acc?.readFullPageContent() ?: "Enable Accessibility permission first, $owner."
+            return BrainResult(pageText, prop = ActionProp.DONE, isSuccess = acc != null)
+        }
         if (lower.contains("what is on") && lower.contains("screen") ||
             lower.contains("summarize") && (lower.contains("screen") || lower.contains("page")) ||
             lower.contains("explain this screen") || lower == "read screen"
         ) {
             onStepProgress("Analyzing screen...", ActionProp.CAMERA)
-            val acc = phone.accessibility()
             if (acc != null && config.geminiApiKey.isNotBlank()) {
                 val shot = acc.captureScreenJpegBase64()
                 val ui = acc.formatUiTreeForLlm(30)
@@ -254,20 +499,35 @@ class AssistantBrain(
             return BrainResult(acc?.readScreenSummary() ?: "Enable Accessibility permission first, $owner.", prop = ActionProp.CAMERA, isSuccess = acc != null)
         }
 
-        // 5. Time / Date / Battery
+        // 15. Contact Details Lookup (Phone, Email, Birthday, Address)
+        val detailMatch = Regex("""what is ([a-zA-Z ]+?)'?s (?:phone )?(number|email|birthday|address)""").find(lower)
+        if (detailMatch != null) {
+            return BrainResult("$owner, ${phone.lookupContactDetails(detailMatch.groupValues[1], config)}", prop = ActionProp.DONE)
+        }
+
+        // 16. Time / Date / Battery / Storage / Device Info
         if (lower.contains("time") && !lower.contains("set alarm")) {
             return BrainResult("$owner, ${phone.getCurrentTimeAndDate()}", prop = ActionProp.CLOCK)
         }
         if (lower.contains("battery")) {
             return BrainResult("$owner, ${phone.getBatteryPercent()}", prop = ActionProp.DONE)
         }
+        if (lower.contains("storage") || lower.contains("phone model") || lower.contains("android version") || lower.contains("device info")) {
+            return BrainResult("$owner, ${phone.getStorageAndDeviceInfo()}", prop = ActionProp.DONE)
+        }
 
-        // 6. Notifications & OTP Copy/Paste
-        if (lower.contains("notification") || lower.contains("otp")) {
+        // 17. Notifications, Unread Emails, Inline Smart Reply & OTP Copy/Paste
+        val inlineReplyMatch = Regex("""^reply\s+(.+?)\s+to\s+([a-zA-Z ]+)$""").find(lower)
+        if (inlineReplyMatch != null) {
+            val replyText = inlineReplyMatch.groupValues[1].trim()
+            val sender = inlineReplyMatch.groupValues[2].trim()
+            val inlineRes = AssistantNotificationService.replyToSenderInline(context, sender, replyText)
+            if (inlineRes != null) return BrainResult("$owner, $inlineRes", prop = ActionProp.WHATSAPP)
+        }
+        if (lower.contains("notification") || lower.contains("otp") || lower.contains("unread email") || lower.contains("unread message")) {
             if (lower.contains("otp")) {
                 val otp = phone.getLatestOtpCode()
                 if (otp != null) {
-                    val acc = phone.accessibility()
                     val pasted = acc?.pasteTextIntoFocusedOrIndex(otp) == true
                     return BrainResult(
                         reply = if (pasted) "$owner, copied and pasted OTP $otp!"
@@ -277,15 +537,17 @@ class AssistantBrain(
                 }
                 return BrainResult("$owner, no recent OTP notification found yet.", prop = ActionProp.CAMERA, isSuccess = false)
             }
-            val summary = phone.readLatestNotifications()
+            val emailsOnly = lower.contains("email")
+            val msgsOnly = lower.contains("message")
+            val summary = phone.readLatestNotifications(emailsOnly = emailsOnly, messagesOnly = msgsOnly)
             if (lower.contains("summarize") && config.geminiApiKey.isNotBlank()) {
-                val resp = GeminiClient.ask(config, "Summarize these phone notifications briefly:\n$summary")
+                val resp = GeminiClient.ask(config, "Summarize these notifications/emails concisely:\n$summary")
                 if (!resp.text.isNullOrBlank()) return BrainResult(resp.text, prop = ActionProp.CAMERA)
             }
             return BrainResult(summary, prop = ActionProp.CAMERA)
         }
 
-        // 7. Share downloaded document / PDF / Aadhaar / PAN to WhatsApp
+        // 18. Share downloaded document / PDF / Aadhaar / PAN to WhatsApp
         if ((lower.contains("document") || lower.contains("file") || lower.contains("pdf") ||
                 lower.contains("aadhaar") || lower.contains("aadhar") || lower.contains("pan")) &&
             (lower.contains("bhej") || lower.contains("send") || lower.contains("share") || lower.contains("whatsapp"))
@@ -298,14 +560,54 @@ class AssistantBrain(
                 else -> ""
             }
             if (contactMatch != null) {
-                val cleanName = contactMatch.replaceFirstChar { it.uppercase() }
+                val cleanName = phone.resolveRelationshipOrContactName(contactMatch, config)
+                    .replaceFirstChar { it.uppercase() }
                 onStepProgress("Sending to $cleanName on WhatsApp...", ActionProp.WHATSAPP)
                 val msg = phone.shareDownloadToWhatsApp(cleanName, keyword)
                 return BrainResult("$owner, $msg", prop = ActionProp.DONE)
             }
         }
 
-        // 8. YouTube search & play
+        // 19. Active Call Handling (Answer / Hang Up / Speaker / WhatsApp Audio & Video Call)
+        if (lower.contains("answer call") || lower.contains("pick up call") || lower == "answer") {
+            return BrainResult("$owner, ${phone.answerIncomingCall()}", prop = ActionProp.DONE)
+        }
+        if (lower.contains("hang up") || lower.contains("end call") || lower.contains("decline call") || lower.contains("cut call")) {
+            return BrainResult("$owner, ${phone.endOrRejectCall()}", prop = ActionProp.DONE)
+        }
+        if (lower.contains("speaker on") || lower.contains("put call on speaker")) {
+            return BrainResult("$owner, ${phone.setCallSpeakerphone(true)}", prop = ActionProp.HEADPHONES)
+        }
+        if (lower.contains("speaker off") || lower.contains("earpiece")) {
+            return BrainResult("$owner, ${phone.setCallSpeakerphone(false)}", prop = ActionProp.HEADPHONES)
+        }
+        if (lower.contains("video call") || (lower.contains("whatsapp") && lower.contains("call"))) {
+            val target = lower.replace("video call", "").replace("voice call", "").replace("on whatsapp", "")
+                .replace("whatsapp", "").replace("call", "").trim()
+            if (target.isNotEmpty()) {
+                val isVideo = lower.contains("video")
+                onStepProgress("Starting call with $target...", ActionProp.WHATSAPP)
+                return BrainResult("$owner, ${phone.startWhatsAppCall(phone.resolveRelationshipOrContactName(target, config), isVideo)}", prop = ActionProp.DONE)
+            }
+        }
+
+        // 20. YouTube / Spotify / Music Playback & Song Recognition
+        if (lower.contains("what song is this") || lower.contains("identify song") || lower.contains("name this song")) {
+            return BrainResult("$owner, ${phone.identifySongNearby()}", prop = ActionProp.HEADPHONES)
+        }
+        if (lower in listOf("pause music", "pause song", "pause", "resume music", "play music")) {
+            return BrainResult("$owner, ${phone.dispatchMediaControl(if (lower.contains("pause")) "pause" else "play")}", prop = ActionProp.HEADPHONES)
+        }
+        if (lower.contains("next song") || lower.contains("skip track") || lower.contains("next track")) {
+            return BrainResult("$owner, ${phone.dispatchMediaControl("next")}", prop = ActionProp.HEADPHONES)
+        }
+        if (lower.contains("previous song") || lower.contains("previous track")) {
+            return BrainResult("$owner, ${phone.dispatchMediaControl("previous")}", prop = ActionProp.HEADPHONES)
+        }
+        if (lower.contains("on spotify") || lower.startsWith("play song ") || lower.startsWith("play music ")) {
+            val q = lower.removePrefix("play song ").removePrefix("play music ").replace("on spotify", "").trim()
+            if (q.isNotEmpty()) return BrainResult("$owner, ${phone.playMusicFromSearch(q)}", prop = ActionProp.HEADPHONES)
+        }
         if ((lower.contains("youtube") || lower.startsWith("play ")) &&
             (lower.contains("play") || lower.contains("search") || lower.contains("chalao") || lower.contains("haaku"))
         ) {
@@ -319,26 +621,38 @@ class AssistantBrain(
             }
         }
 
-        // 9. WhatsApp text message
+        // 21. SMS & WhatsApp text messages (with Messaging Reminder pop!)
+        if (lower.contains("send sms") || lower.contains("text message")) {
+            val m = Regex("""(?:send sms|text message)\s+(?:to\s+)?([a-zA-Z ]+?)\s+(?:saying|say|:)?\s*(.+)""").find(lower)
+            if (m != null) {
+                val target = m.groupValues[1].trim()
+                val msgBody = m.groupValues[2].trim()
+                return BrainResult(
+                    reply = "$owner, should I send SMS \"$msgBody\" to $target? Say Yes to confirm.",
+                    prop = ActionProp.DONE,
+                    needsConfirmation = true,
+                    pendingAsyncAction = { phone.sendSms(target, msgBody, config) }
+                )
+            }
+        }
         if ((lower.contains("whatsapp") || lower.contains("message")) &&
             (lower.contains("send") || lower.contains("msg") || lower.contains("message") || lower.contains("saying"))
         ) {
             val sendMatch = Regex("""(?:send|msg|message)\s+(.+?)\s+(?:to|ko|ge)\s+([a-zA-Z0-9 ]+)""").find(lower)
             val waToMatch = Regex("""whatsapp\s+([a-zA-Z]+)\s+(?:saying|say|that|:)?\s*(.+)""").find(lower)
-            if (sendMatch != null) {
-                val message = sendMatch.groupValues[1].trim()
-                val recipient = sendMatch.groupValues[2].replace("on whatsapp", "").trim()
+            val (rawRecipient, message) = when {
+                sendMatch != null -> sendMatch.groupValues[2].replace("on whatsapp", "").trim() to sendMatch.groupValues[1].trim()
+                waToMatch != null -> waToMatch.groupValues[1].trim() to waToMatch.groupValues[2].trim()
+                else -> "" to ""
+            }
+            if (rawRecipient.isNotEmpty() && message.isNotEmpty()) {
+                val recipient = phone.resolveRelationshipOrContactName(rawRecipient, config)
+                val pendingReminders = org.popContactReminders(recipient)
+                val remNote = if (pendingReminders.isNotEmpty()) {
+                    " Note — your reminder for $recipient: ${pendingReminders.joinToString(", ")}."
+                } else ""
                 return BrainResult(
-                    reply = "$owner, should I send \"$message\" to $recipient on WhatsApp? Say Yes to confirm.",
-                    prop = ActionProp.WHATSAPP,
-                    needsConfirmation = true,
-                    pendingAsyncAction = { phone.automateWhatsAppMessage(recipient, message) }
-                )
-            } else if (waToMatch != null) {
-                val recipient = waToMatch.groupValues[1].trim()
-                val message = waToMatch.groupValues[2].trim()
-                return BrainResult(
-                    reply = "$owner, should I send \"$message\" to $recipient on WhatsApp? Say Yes to confirm.",
+                    reply = "$owner, should I send \"$message\" to $recipient on WhatsApp?$remNote Say Yes to confirm.",
                     prop = ActionProp.WHATSAPP,
                     needsConfirmation = true,
                     pendingAsyncAction = { phone.automateWhatsAppMessage(recipient, message) }
@@ -346,7 +660,7 @@ class AssistantBrain(
             }
         }
 
-        // 10. UPI Payments with Confirmation + Safe PIN Hand-off
+        // 22. UPI Payments with Confirmation + Safe PIN Hand-off
         if (lower.contains("pay ") || lower.contains("send ") || lower.contains("bhejo") ||
             lower.contains("transfer") || lower.contains("haaku") || lower.contains("moklo") ||
             lower.contains("google pay") || lower.contains("gpay")
@@ -360,7 +674,7 @@ class AssistantBrain(
                     lower.contains("paytm") -> "paytm"
                     else -> "google pay"
                 }
-                val cleanName = toMatch.replaceFirstChar { it.uppercase() }
+                val cleanName = phone.resolveRelationshipOrContactName(toMatch, config).replaceFirstChar { it.uppercase() }
                 return BrainResult(
                     reply = "$owner, should I open $appPref to pay ₹$amount to $cleanName? Say Yes to confirm.",
                     prop = ActionProp.CLOCK,
@@ -370,13 +684,39 @@ class AssistantBrain(
             }
         }
 
-        // 11. Maps Navigation
+        // 23. Navigation & Transit Directions
+        if (lower.startsWith("walking directions to ") || lower.startsWith("walk to ")) {
+            val p = lower.removePrefix("walking directions to ").removePrefix("walk to ").trim()
+            return BrainResult("$owner, ${phone.navigateTo(p, "w")}", prop = ActionProp.LAPTOP)
+        }
+        if (lower.startsWith("cycling directions to ")) {
+            val p = lower.removePrefix("cycling directions to ").trim()
+            return BrainResult("$owner, ${phone.navigateTo(p, "b")}", prop = ActionProp.LAPTOP)
+        }
+        if (lower.startsWith("transit directions to ") || lower.startsWith("bus directions to ") || lower.startsWith("metro directions to ")) {
+            val p = lower.substringAfter("directions to ").trim()
+            return BrainResult("$owner, ${phone.navigateTo(p, "transit")}", prop = ActionProp.LAPTOP)
+        }
         if (lower.startsWith("navigate to ") || lower.startsWith("directions to ")) {
             val place = lower.removePrefix("navigate to ").removePrefix("directions to ").trim()
             if (place.isNotEmpty()) return BrainResult("$owner, ${phone.navigateTo(place)}", prop = ActionProp.LAPTOP)
         }
 
-        // 12. Open ANY installed APK
+        // 24. Gallery Photo Search
+        if (lower.startsWith("find photo") || lower.startsWith("show photo") || lower.startsWith("search photo")) {
+            val kw = lower.replace(Regex("""^(find|show|search)\s+photos?\s*(?:of|in|named)?\s*"""), "").trim()
+            return BrainResult("$owner, ${phone.searchGalleryPhotoAndOpen(kw)}", prop = ActionProp.CAMERA)
+        }
+
+        // 25. Third-party deep shortcuts (Uber, Swiggy, Zomato, Instagram, Play Store)
+        if (lower.startsWith("book uber to ") || lower.startsWith("uber to ")) {
+            val dest = lower.substringAfter(" to ").trim()
+            val u = Uri.parse("https://m.uber.com/ul/?action=setPickup&dropoff[formatted_address]=${Uri.encode(dest)}")
+            val opened = runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, u).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }.isSuccess
+            return BrainResult(if (opened) "$owner, opening Uber ride to $dest." else "$owner, ${phone.openAppByName("uber").second}", prop = ActionProp.LAPTOP)
+        }
+
+        // 26. Open ANY installed APK
         val openPrefixes = listOf("open ", "launch ", "start ", "kholo ", "khol ", "tere ", "chalu karo ", "open maadu ")
         for (prefix in openPrefixes) {
             if (lower.startsWith(prefix)) {
@@ -400,7 +740,7 @@ class AssistantBrain(
             }
         }
 
-        // 13. Web Search
+        // 27. Web Search
         if (lower.startsWith("search ") || lower.startsWith("google ") || lower.endsWith(" search")) {
             val q = lower.removePrefix("search ").removePrefix("google ").removeSuffix(" search").trim()
             if (q.isNotEmpty()) {
@@ -409,18 +749,32 @@ class AssistantBrain(
             }
         }
 
-        // 14. Call Contact
+        // 28. Call Contact / Emergency
+        if (lower.contains("call emergency") || lower == "sos" || lower == "call 112" || lower == "call 911") {
+            return BrainResult(
+                reply = "$owner, should I dial emergency services 112? Say Yes to confirm.",
+                prop = ActionProp.CLOCK,
+                needsConfirmation = true,
+                pendingAsyncAction = { phone.callContactOrNumber("112", config).second }
+            )
+        }
         if (lower.startsWith("call ") || lower.contains(" call")) {
             val target = lower.replace("call", "").trim()
             if (target.isNotEmpty()) {
-                val (ok, msg) = phone.callContactOrNumber(target)
+                val (ok, msg) = phone.callContactOrNumber(target, config)
                 return BrainResult("$owner, $msg", prop = ActionProp.DONE, isSuccess = ok)
             }
         }
 
-        // 15. Hardware & System Controls
-        if (lower == "camera" || lower.contains("take selfie") || lower.contains("open camera")) {
-            return BrainResult("$owner, ${phone.openCamera()}", prop = ActionProp.CAMERA)
+        // 29. Hardware, Camera Modes, Flashlight %, Brightness %, Focus/DND, Quick Settings Tiles, Security
+        if (lower.contains("selfie")) return BrainResult("$owner, ${phone.openCamera("selfie")}", prop = ActionProp.CAMERA)
+        if (lower.contains("record video")) return BrainResult("$owner, ${phone.openCamera("video")}", prop = ActionProp.CAMERA)
+        if (lower == "camera" || lower.contains("open camera")) return BrainResult("$owner, ${phone.openCamera("photo")}", prop = ActionProp.CAMERA)
+
+        val flashPct = Regex("""(?:torch|flashlight).*?(\d{1,3})\s*%""").find(lower)?.groupValues?.get(1)?.toIntOrNull()
+        if (flashPct != null) {
+            val (ok, msg) = phone.setFlashlight(true, flashPct)
+            return BrainResult("$owner, $msg", prop = ActionProp.DONE, isSuccess = ok)
         }
         if (lower.contains("torch on") || lower.contains("flashlight on") || lower.contains("light on")) {
             val (ok, msg) = phone.setFlashlight(true)
@@ -430,20 +784,65 @@ class AssistantBrain(
             val (ok, msg) = phone.setFlashlight(false)
             return BrainResult("$owner, $msg", prop = ActionProp.DONE, isSuccess = ok)
         }
-        if (lower.contains("wifi")) return BrainResult("$owner, ${phone.openWifiSettings()}", prop = ActionProp.DONE)
-        if (lower.contains("bluetooth")) return BrainResult("$owner, ${phone.openSettingScreen(Settings.ACTION_BLUETOOTH_SETTINGS, "Bluetooth")}", prop = ActionProp.DONE)
-        if (lower.contains("settings")) return BrainResult("$owner, ${phone.openSettingScreen(Settings.ACTION_SETTINGS, "System")}", prop = ActionProp.DONE)
 
-        if (lower.contains("volume up") || lower.contains("increase volume")) {
-            return BrainResult(phone.adjustVolume(AudioManager.ADJUST_RAISE), prop = ActionProp.DONE)
-        }
-        if (lower.contains("volume down") || lower.contains("decrease volume")) {
-            return BrainResult(phone.adjustVolume(AudioManager.ADJUST_LOWER), prop = ActionProp.DONE)
-        }
+        val brightPct = Regex("""brightness.*?(\d{1,3})""").find(lower)?.groupValues?.get(1)?.toIntOrNull()
+        if (brightPct != null) return BrainResult("$owner, ${phone.setBrightnessPercent(brightPct)}", prop = ActionProp.DONE)
+        if (lower.contains("brightness max") || lower.contains("full brightness")) return BrainResult("$owner, ${phone.setBrightnessPercent(100)}", prop = ActionProp.DONE)
+        if (lower.contains("brightness low") || lower.contains("dim screen")) return BrainResult("$owner, ${phone.setBrightnessPercent(20)}", prop = ActionProp.DONE)
+
+        val volPct = Regex("""volume.*?(\d{1,3})""").find(lower)?.groupValues?.get(1)?.toIntOrNull()
+        if (volPct != null) return BrainResult("$owner, ${phone.setVolumePercent(volPct)}", prop = ActionProp.DONE)
+        if (lower.contains("volume up") || lower.contains("increase volume")) return BrainResult(phone.adjustVolume(AudioManager.ADJUST_RAISE), prop = ActionProp.DONE)
+        if (lower.contains("volume down") || lower.contains("decrease volume")) return BrainResult(phone.adjustVolume(AudioManager.ADJUST_LOWER), prop = ActionProp.DONE)
         if (lower.contains("mute")) return BrainResult(phone.adjustVolume(AudioManager.ADJUST_MUTE), prop = ActionProp.DONE)
 
-        // 16. Accessibility Screen Controls
-        val acc = phone.accessibility()
+        if (lower.contains("do not disturb") || lower.contains("dnd") || lower.contains("focus mode") || lower.contains("sleep mode")) {
+            val turnOff = lower.contains("off") || lower.contains("disable")
+            return BrainResult("$owner, ${phone.setDoNotDisturb(!turnOff)}", prop = ActionProp.DONE)
+        }
+
+        if (lower.contains("dark mode") || lower.contains("night shift") || lower.contains("night light") ||
+            lower.contains("hotspot") || lower.contains("mobile data") || lower.contains("airplane mode") ||
+            lower.contains("battery saver") || lower.contains("screen record")
+        ) {
+            val tiles = when {
+                lower.contains("dark mode") -> arrayOf("Dark theme", "Dark mode")
+                lower.contains("night") -> arrayOf("Night Light", "Eye comfort")
+                lower.contains("hotspot") -> arrayOf("Hotspot", "Mobile Hotspot")
+                lower.contains("mobile data") -> arrayOf("Mobile data", "Internet")
+                lower.contains("airplane") -> arrayOf("Airplane mode", "Flight mode")
+                lower.contains("battery saver") -> arrayOf("Battery Saver", "Power saving")
+                else -> arrayOf("Screen record", "Screen recorder")
+            }
+            val toggled = acc?.toggleQuickSettingTile(*tiles) ?: false
+            if (toggled) return BrainResult("$owner, toggled ${tiles.first()}.", prop = ActionProp.DONE)
+            return BrainResult("$owner, ${phone.openSettingScreen(Settings.ACTION_SETTINGS, tiles.first())}", prop = ActionProp.DONE)
+        }
+
+        if (lower.contains("wifi")) {
+            if (acc != null && acc.toggleQuickSettingTile("Wi-Fi", "Internet")) {
+                return BrainResult("$owner, toggled Wi-Fi.", prop = ActionProp.DONE)
+            }
+            return BrainResult("$owner, ${phone.openWifiSettings()}", prop = ActionProp.DONE)
+        }
+        if (lower.contains("bluetooth")) {
+            if (acc != null && acc.toggleQuickSettingTile("Bluetooth")) {
+                return BrainResult("$owner, toggled Bluetooth.", prop = ActionProp.DONE)
+            }
+            return BrainResult("$owner, ${phone.openSettingScreen(Settings.ACTION_BLUETOOTH_SETTINGS, "Bluetooth")}", prop = ActionProp.DONE)
+        }
+        if (lower.contains("settings")) return BrainResult("$owner, ${phone.openSettingScreen(Settings.ACTION_SETTINGS, "System")}", prop = ActionProp.DONE)
+
+        if (lower.contains("lock screen") || lower.contains("lock my screen") || lower.contains("lock phone")) {
+            val ok = acc?.lockScreen() ?: false
+            return BrainResult(if (ok) "Locking screen, $owner." else "Enable Accessibility permission first to lock screen by voice.", prop = ActionProp.DONE, isSuccess = ok)
+        }
+        if (lower.contains("restart phone") || lower.contains("power off phone") || lower.contains("power menu")) {
+            val ok = acc?.openPowerDialog() ?: false
+            return BrainResult(if (ok) "Opened power/restart menu, $owner." else "Enable Accessibility permission first to open the power menu.", prop = ActionProp.DONE, isSuccess = ok)
+        }
+
+        // 30. Accessibility Screen Controls
         when {
             lower == "home" || lower.contains("go home") -> {
                 val ok = acc?.goHome() ?: false
@@ -482,7 +881,13 @@ class AssistantBrain(
             }
         }
 
-        // 17. Alarm
+        // 31. Alarms
+        if (lower.contains("dismiss alarm") || lower.contains("turn off all alarm") || lower.contains("cancel alarm")) {
+            return BrainResult("$owner, ${phone.dismissOrShowAlarms(dismiss = true)}", prop = ActionProp.CLOCK)
+        }
+        if (lower.contains("show alarm")) {
+            return BrainResult("$owner, ${phone.dismissOrShowAlarms(dismiss = false)}", prop = ActionProp.CLOCK)
+        }
         if (lower.contains("alarm")) {
             val timeMatch = Regex("""(\d{1,2})[:\s](\d{2})""").find(lower)
             if (timeMatch != null) {
@@ -493,7 +898,7 @@ class AssistantBrain(
             }
         }
 
-        // 18. Match installed app name directly
+        // 32. Match installed app name directly
         val appMatch = phone.listLaunchableApps().firstOrNull {
             lower == it.label.lowercase() || lower.contains(it.label.lowercase())
         }
@@ -502,9 +907,10 @@ class AssistantBrain(
             return BrainResult("$owner, $msg", prop = ActionProp.DONE, isSuccess = ok)
         }
 
-        // 19. Autonomous Multimodal Agent vs Siri Writing/Translation/Chat
+        // 33. Autonomous Multimodal Agent vs Siri Writing/Translation/Chat
         if (config.geminiApiKey.isNotBlank()) {
             val isWritingOrTranslation = lower.startsWith("write ") || lower.startsWith("draft ") ||
+                lower.startsWith("rewrite ") || lower.startsWith("proofread ") ||
                 lower.startsWith("translate ") || lower.startsWith("summarize ")
 
             if (!isWritingOrTranslation && acc != null && listOf(

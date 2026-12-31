@@ -110,6 +110,14 @@ class AssistantConfig(context: Context) {
         get() = prefs.getBoolean("screen_off_wake_enabled", true)
         set(value) = prefs.edit().putBoolean("screen_off_wake_enabled", value).apply()
 
+    var announceNotificationsEnabled: Boolean
+        get() = prefs.getBoolean("announce_notifications_enabled", false)
+        set(value) = prefs.edit().putBoolean("announce_notifications_enabled", value).apply()
+
+    var lastWakeDebug: String
+        get() = prefs.getString("last_wake_debug", "Waiting to start...") ?: "Waiting to start..."
+        set(value) = prefs.edit().putString("last_wake_debug", value).apply()
+
     var bubbleSizeDp: Int
         get() = prefs.getInt("bubble_size_dp", 78)
         set(value) = prefs.edit().putInt("bubble_size_dp", value.coerceIn(52, 120)).apply()
@@ -155,8 +163,8 @@ class AssistantConfig(context: Context) {
         set(value) = prefs.edit().putBoolean("wake_word_enabled", value).apply()
 
     var vadSensitivity: Int
-        get() = prefs.getInt("vad_sensitivity", 850)
-        set(value) = prefs.edit().putInt("vad_sensitivity", value.coerceIn(300, 3500)).apply()
+        get() = prefs.getInt("vad_sensitivity", 650)
+        set(value) = prefs.edit().putInt("vad_sensitivity", value.coerceIn(220, 3500)).apply()
 
     var aiProvider: String
         get() = prefs.getString("ai_provider", "GEMINI") ?: "GEMINI"
@@ -175,7 +183,24 @@ class AssistantConfig(context: Context) {
         get() = prefs.getString("gemini_api_key", "") ?: ""
         set(value) = prefs.edit().putString("gemini_api_key", value.trim()).apply()
 
-    // Personal Memory Vault (Siri-style Personal Context Understanding)
+    // Parked Car Pin ("Where did I park?")
+    fun saveParkedLocation(lat: Double, lng: Double, note: String = "") {
+        prefs.edit()
+            .putString("parked_lat", lat.toString())
+            .putString("parked_lng", lng.toString())
+            .putString("parked_note", note)
+            .putLong("parked_ts", System.currentTimeMillis())
+            .apply()
+    }
+
+    fun getParkedLocation(): Triple<Double, Double, String>? {
+        val lat = prefs.getString("parked_lat", null)?.toDoubleOrNull() ?: return null
+        val lng = prefs.getString("parked_lng", null)?.toDoubleOrNull() ?: return null
+        val note = prefs.getString("parked_note", "") ?: ""
+        return Triple(lat, lng, note)
+    }
+
+    // Personal Memory Vault & Family/Work Relationships (Siri Deep Personal Context)
     fun savePersonalFact(key: String, value: String) {
         val map = getPersonalFacts().toMutableMap()
         map[key.trim().lowercase()] = value.trim()
@@ -202,11 +227,78 @@ class AssistantConfig(context: Context) {
         return facts.entries.joinToString(" | ") { "${it.key}=${it.value}" }
     }
 
+    fun saveNote(title: String, body: String, append: Boolean = false) {
+        val map = getNotes().toMutableMap()
+        val cleanTitle = title.trim().ifBlank { "Quick Note" }
+        map[cleanTitle] = if (append && map.containsKey(cleanTitle)) {
+            "${map[cleanTitle]}\n${body.trim()}"
+        } else {
+            body.trim()
+        }
+        val obj = JSONObject()
+        map.forEach { (k, v) -> obj.put(k, v) }
+        prefs.edit().putString("siri_notes_json", obj.toString()).apply()
+    }
+
+    fun getNotes(): Map<String, String> {
+        val raw = prefs.getString("siri_notes_json", null) ?: return emptyMap()
+        return try {
+            val obj = JSONObject(raw)
+            buildMap { obj.keys().forEach { k -> put(k, obj.getString(k)) } }
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun addListItem(listName: String, item: String) {
+        val all = getLists().toMutableMap()
+        val key = listName.trim().lowercase().ifBlank { "to-do" }
+        val items = all[key]?.toMutableList() ?: mutableListOf()
+        if (!items.any { it.equals(item.trim(), ignoreCase = true) }) {
+            items.add(item.trim())
+        }
+        all[key] = items
+        saveListsMap(all)
+    }
+
+    fun clearList(listName: String) {
+        val all = getLists().toMutableMap()
+        all.remove(listName.trim().lowercase())
+        saveListsMap(all)
+    }
+
+    private fun saveListsMap(all: Map<String, List<String>>) {
+        val obj = JSONObject()
+        all.forEach { (k, v) -> obj.put(k, JSONArray(v)) }
+        prefs.edit().putString("siri_lists_json", obj.toString()).apply()
+    }
+
+    fun getLists(): Map<String, List<String>> {
+        val raw = prefs.getString("siri_lists_json", null) ?: return emptyMap()
+        return try {
+            val obj = JSONObject(raw)
+            buildMap {
+                obj.keys().forEach { k ->
+                    val arr = obj.getJSONArray(k)
+                    put(k, buildList { for (i in 0 until arr.length()) add(arr.getString(i)) })
+                }
+            }
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+
+    fun saveRemindersJson(json: String) {
+        prefs.edit().putString("siri_reminders_json", json).apply()
+    }
+
+    fun getRemindersJson(): String = prefs.getString("siri_reminders_json", "[]") ?: "[]"
+
     // Siri-style Conversation History
     fun appendConversation(role: String, text: String) {
         val list = getConversationHistory().toMutableList()
         list.add(ConversationEntry(role, text, System.currentTimeMillis()))
-        val trimmed = list.takeLast(30)
+        val trimmed = list.takeLast(40)
         val arr = JSONArray()
         trimmed.forEach {
             arr.put(JSONObject().apply {

@@ -71,6 +71,8 @@ class AssistantAccessibilityService : AccessibilityService() {
     fun takeScreenshot(): Boolean =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT) else false
 
+    fun openPowerDialog(): Boolean = performGlobalAction(GLOBAL_ACTION_POWER_DIALOG)
+
     fun dumpInteractiveElements(maxItems: Int = 45): List<UiElement> {
         val result = mutableListOf<UiElement>()
         val roots = mutableListOf<AccessibilityNodeInfo>()
@@ -363,5 +365,35 @@ class AssistantAccessibilityService : AccessibilityService() {
             .distinct()
         return if (items.isEmpty()) "No readable text found on screen right now."
         else items.take(12).joinToString(". ")
+    }
+
+    suspend fun readFullPageContent(): String {
+        val collected = linkedSetOf<String>()
+        repeat(3) { page ->
+            dumpInteractiveElements(55)
+                .map { it.label() }
+                .filter { it.length > 18 }
+                .forEach { collected.add(it) }
+            if (page < 2) {
+                scrollScreen(true)
+                kotlinx.coroutines.delay(550)
+            }
+        }
+        return if (collected.isEmpty()) readScreenSummary()
+        else collected.take(14).joinToString(". ")
+    }
+
+    suspend fun toggleQuickSettingTile(vararg tileNames: String): Boolean {
+        if (!openQuickSettings()) return false
+        kotlinx.coroutines.delay(700)
+        var hit = tileNames.any { clickByText(it) }
+        if (!hit) {
+            swipeHorizontal(leftToRight = false)
+            kotlinx.coroutines.delay(500)
+            hit = tileNames.any { clickByText(it) }
+        }
+        kotlinx.coroutines.delay(350)
+        goBack()
+        return hit
     }
 }

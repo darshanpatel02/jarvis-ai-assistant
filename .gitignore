@@ -13,3 +13,4 @@ dist/
 *.aab
 *.keystore
 *.jks
+.kotlin/

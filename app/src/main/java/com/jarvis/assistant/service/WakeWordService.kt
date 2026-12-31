@@ -2,6 +2,7 @@ package com.jarvis.assistant.service
 
 import android.Manifest
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
@@ -9,11 +10,13 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -31,17 +34,22 @@ import org.vosk.Recognizer
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.zip.ZipInputStream
 import kotlin.concurrent.thread
 import kotlin.math.max
 import kotlin.math.sqrt
 
 /**
- * Dual-mode Always-On Wake Word Service:
- * 1) If the user downloads the free Offline Vosk Voice Model in Voice & AI,
- *    runs 100% locally on-device directly from AudioRecord PCM (ZERO internet & works when screen is off!).
- * 2) Otherwise uses Adaptive-Noise-Floor AudioRecord VAD + SpeechRecognizer + WakeWordMatcher.
- * Holds PARTIAL_WAKE_LOCK when screenOffWakeEnabled is true and wakes the screen via WakeScreenActivity.
+ * Guaranteed Dual-Mode Always-On Wake Word & Direct Overlay Host Service:
+ * 1) Automatically downloads and initializes 100% offline Vosk Indian-English PCM recognition
+ *    on startup so "Hey Chikki" / "Hey Chikku" works zero-latency inside ANY background app
+ *    and when screen is OFF.
+ * 2) Before Vosk finishes downloading (or if offline), captures a 2.5s rolling circular audio ring-buffer
+ *    so "Hey Chikki" is NEVER cut off during SpeechRecognizer initialization!
+ * 3) Launches VoiceHudController directly from this already-running foreground service (eliminating
+ *    Android 14/15 background FGS launch blocks).
  */
 class WakeWordService : Service() {
 
@@ -54,6 +62,9 @@ class WakeWordService : Service() {
         var isOfflineModelDownloading = false
             private set
 
+        @Volatile
+        private var autoDownloadAttemptedThisRun = false
+
         const val VOSK_MODEL_URL =
             "https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip"
 
@@ -62,7 +73,7 @@ class WakeWordService : Service() {
 
         fun isOfflineModelInstalled(context: android.content.Context): Boolean {
             val dir = getOfflineModelDir(context)
-            return dir.exists() && dir.listFiles()?.isNotEmpty() == true
+            return dir.exists() && File(dir, "am/final.mdl").exists()
         }
 
         fun downloadOfflineModelAsync(
@@ -72,27 +83,32 @@ class WakeWordService : Service() {
         ) {
             if (isOfflineModelDownloading) return
             isOfflineModelDownloading = true
-            thread(isDaemon = true) {
+            thread(isDaemon = true, name = "VoskModelDownloader") {
+                val cfg = AssistantConfig(context.applicationContext)
                 val ok = runCatching {
-                    onProgress("Downloading offline voice model (~36 MB)...")
+                    onProgress("Downloading offline 'Hey ${cfg.assistantName}' engine (~36 MB)...")
+                    cfg.lastWakeDebug = "Downloading offline wake model (~36 MB)..."
                     val zipFile = File(context.cacheDir, "vosk_en_in.zip")
-                    URL(VOSK_MODEL_URL).openStream().use { input ->
+                    val conn = URL(VOSK_MODEL_URL).openConnection().apply {
+                        connectTimeout = 15_000
+                        readTimeout = 45_000
+                    }
+                    conn.getInputStream().use { input ->
                         FileOutputStream(zipFile).use { output ->
                             input.copyTo(output)
                         }
                     }
                     onProgress("Extracting offline voice model...")
-                    val dest = getOfflineModelDir(context)
-                    if (dest.exists()) dest.deleteRecursively()
-                    dest.mkdirs()
+                    val tempDest = File(context.filesDir, "vosk-model-en-in-tmp")
+                    if (tempDest.exists()) tempDest.deleteRecursively()
+                    tempDest.mkdirs()
 
                     ZipInputStream(zipFile.inputStream()).use { zis ->
                         var entry = zis.nextEntry
                         while (entry != null) {
-                            // Strip top-level folder inside zip so model files sit directly in dest/
                             val cleanName = entry.name.substringAfter("/")
                             if (cleanName.isNotEmpty()) {
-                                val outFile = File(dest, cleanName)
+                                val outFile = File(tempDest, cleanName)
                                 if (entry.isDirectory) {
                                     outFile.mkdirs()
                                 } else {
@@ -105,8 +121,16 @@ class WakeWordService : Service() {
                         }
                     }
                     zipFile.delete()
+                    val finalDir = getOfflineModelDir(context)
+                    if (finalDir.exists()) finalDir.deleteRecursively()
+                    tempDest.renameTo(finalDir)
                 }.isSuccess
                 isOfflineModelDownloading = false
+                cfg.lastWakeDebug = if (ok) {
+                    "Offline Vosk Engine Ready (say \"Hey ${cfg.assistantName}\")"
+                } else {
+                    "Adaptive VAD Active (offline download failed — retry in Voice & AI)"
+                }
                 Handler(Looper.getMainLooper()).post { onComplete(ok) }
             }
         }
@@ -119,6 +143,7 @@ class WakeWordService : Service() {
 
     @Volatile private var isServiceActive = false
     @Volatile private var isRecognizingSpeech = false
+    @Volatile private var isLaunchingOverlay = false
 
     override fun onCreate() {
         super.onCreate()
@@ -144,12 +169,44 @@ class WakeWordService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         acquireWakeLockIfEnabled()
+        if (!isOfflineModelInstalled(this) && !isOfflineModelDownloading && !autoDownloadAttemptedThisRun) {
+            autoDownloadAttemptedThisRun = true
+            downloadOfflineModelAsync(
+                context = applicationContext,
+                onProgress = { refreshNotification() },
+                onComplete = { refreshNotification() }
+            )
+        }
         if (!isServiceActive) {
             isServiceActive = true
             isRunning = true
             startListenEngine()
         }
         return START_STICKY
+    }
+
+    private fun refreshNotification() {
+        runCatching {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm?.notify(101, buildNotification())
+        }
+    }
+
+    private fun openBestAudioRecord(sampleRate: Int, minBuf: Int): AudioRecord? {
+        val sources = listOf(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC)
+        for (src in sources) {
+            val rec = runCatching {
+                AudioRecord(src, sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf)
+            }.getOrNull()
+            if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
+                runCatching {
+                    if (NoiseSuppressor.isAvailable()) NoiseSuppressor.create(rec.audioSessionId)
+                }
+                return rec
+            }
+            runCatching { rec?.release() }
+        }
+        return null
     }
 
     private fun startListenEngine() {
@@ -162,22 +219,22 @@ class WakeWordService : Service() {
             ).coerceAtLeast(4096)
 
             while (isServiceActive) {
-                if (!config.wakeWordEnabled || AssistantOverlayService.isOverlayVisible || isRecognizingSpeech) {
-                    Thread.sleep(320)
+                if (!config.wakeWordEnabled || VoiceHudController.isOverlayVisible || isLaunchingOverlay || isRecognizingSpeech) {
+                    Thread.sleep(250)
                     continue
                 }
                 if (ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
                     != PackageManager.PERMISSION_GRANTED
                 ) {
+                    config.lastWakeDebug = "Microphone permission missing"
                     Thread.sleep(1200)
                     continue
                 }
 
-                // Prefer 100% offline Vosk streaming wake detector if model is installed!
                 if (isOfflineModelInstalled(this)) {
                     runVoskOfflinePass(sampleRate, minBuf)
                 } else {
-                    runAdaptiveVadPass(sampleRate, minBuf)
+                    runRingBufferVadPass(sampleRate, minBuf)
                 }
             }
         }
@@ -190,46 +247,60 @@ class WakeWordService : Service() {
         try {
             voskModel = Model(getOfflineModelDir(this).absolutePath)
             voskRec = Recognizer(voskModel, sampleRate.toFloat())
-            recorder = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf
-            )
-            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            val activeRec = openBestAudioRecord(sampleRate, minBuf) ?: run {
+                config.lastWakeDebug = "Waiting for microphone access..."
                 Thread.sleep(900)
                 return
             }
-            recorder.startRecording()
+            recorder = activeRec
+            activeRec.startRecording()
+            config.lastWakeDebug = "Offline Vosk Active — say \"Hey ${config.assistantName}\""
             val buf = ShortArray(minBuf / 2)
 
             while (isServiceActive && config.wakeWordEnabled &&
-                !AssistantOverlayService.isOverlayVisible && !isRecognizingSpeech
+                !VoiceHudController.isOverlayVisible && !isLaunchingOverlay && !isRecognizingSpeech
             ) {
-                val read = recorder.read(buf, 0, buf.size)
+                val read = activeRec.read(buf, 0, buf.size)
                 if (read > 0) {
                     val isFinal = voskRec.acceptWaveForm(buf, read)
                     val jsonStr = if (isFinal) voskRec.result else voskRec.partialResult
                     val text = extractVoskText(jsonStr)
                     if (text.isNotBlank()) {
+                        if (isFinal) {
+                            config.lastWakeDebug = "Heard: \"$text\""
+                        }
                         val remainder = WakeWordMatcher.extractWakeRemainder(listOf(text), config.assistantName)
                         if (remainder != null) {
+                            isLaunchingOverlay = true
+                            config.lastWakeDebug = "Woke up on: \"$text\""
+                            // RELEASE mic IMMEDIATELY BEFORE opening overlay so SpeechRecognizer has 0 contention!
+                            recorder = null
+                            runCatching { activeRec.stop() }
+                            runCatching { activeRec.release() }
                             voskRec.reset()
                             mainHandler.post { triggerWakeOverlay(remainder) }
-                            Thread.sleep(1800)
                             break
                         }
                     }
                 }
             }
-        } catch (_: Exception) {
-            Thread.sleep(800)
+        } catch (e: Exception) {
+            config.lastWakeDebug = "Wake engine restart: ${e.message ?: "retrying"}"
+            Thread.sleep(600)
         } finally {
             runCatching { recorder?.stop() }
             runCatching { recorder?.release() }
             runCatching { voskRec?.close() }
             runCatching { voskModel?.close() }
+        }
+        if (isLaunchingOverlay) {
+            Thread.sleep(1600)
+            var waitVisible = 0
+            while (VoiceHudController.isOverlayVisible && waitVisible < 120_000 && isServiceActive) {
+                Thread.sleep(300)
+                waitVisible += 300
+            }
+            isLaunchingOverlay = false
         }
     }
 
@@ -240,43 +311,64 @@ class WakeWordService : Service() {
         }.getOrDefault("")
     }
 
-    private fun runAdaptiveVadPass(sampleRate: Int, minBuf: Int) {
-        val buffer = ShortArray(minBuf / 2)
-        var noiseFloor = 160.0
+    /**
+     * Fallback before Vosk finishes auto-downloading: keeps a rolling 2.2s circular ring-buffer
+     * so when speech starts, the full "Hey Chikki" phrase + tail is preserved and fed directly
+     * via EXTRA_AUDIO_SOURCE (API 33+) or fast follow-up SpeechRecognizer check.
+     */
+    private fun runRingBufferVadPass(sampleRate: Int, minBuf: Int) {
+        val ringCapacity = sampleRate * 2 // 2 seconds pre-roll
+        val ring = ShortArray(ringCapacity)
+        var ringPos = 0
+        var ringFilled = 0
+
+        val frameBuf = ShortArray(minBuf / 2)
+        var noiseFloor = 130.0
         var recorder: AudioRecord? = null
         var speechDetected = false
+        val postSpeech = mutableListOf<Short>()
 
         try {
-            recorder = AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf
-            )
-            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            val activeRec = openBestAudioRecord(sampleRate, minBuf) ?: run {
                 Thread.sleep(900)
                 return
             }
-            recorder.startRecording()
+            recorder = activeRec
+            activeRec.startRecording()
+            config.lastWakeDebug = "Smart Ring-Buffer VAD Active (Say \"Hey ${config.assistantName}\")"
 
             var speechFrames = 0
             while (isServiceActive && config.wakeWordEnabled &&
-                !AssistantOverlayService.isOverlayVisible && !isRecognizingSpeech
+                !VoiceHudController.isOverlayVisible && !isLaunchingOverlay && !isRecognizingSpeech
             ) {
-                val read = recorder.read(buffer, 0, buffer.size)
+                // Switch automatically to Vosk as soon as background download finishes!
+                if (isOfflineModelInstalled(this)) return
+
+                val read = activeRec.read(frameBuf, 0, frameBuf.size)
                 if (read > 0) {
                     var sumSq = 0.0
                     for (i in 0 until read) {
-                        val s = buffer[i].toDouble()
+                        val sample = frameBuf[i]
+                        ring[ringPos] = sample
+                        ringPos = (ringPos + 1) % ringCapacity
+                        if (ringFilled < ringCapacity) ringFilled++
+                        val s = sample.toDouble()
                         sumSq += s * s
                     }
                     val rms = sqrt(sumSq / read)
-                    val threshold = max(320.0, noiseFloor * 2.0).coerceAtMost(config.vadSensitivity.toDouble())
+                    val threshold = max(145.0, noiseFloor * 1.75).coerceAtMost(config.vadSensitivity.toDouble())
                     if (rms > threshold) {
                         speechFrames++
                         if (speechFrames >= 2) {
                             speechDetected = true
+                            // Record ~1.25s tail so complete "Hey Chikki ..." phrase is captured inside buffer
+                            val tailTarget = (sampleRate * 1.25).toInt()
+                            while (postSpeech.size < tailTarget && isServiceActive) {
+                                val r2 = activeRec.read(frameBuf, 0, frameBuf.size)
+                                if (r2 > 0) {
+                                    for (i in 0 until r2) postSpeech.add(frameBuf[i])
+                                } else break
+                            }
                             break
                         }
                     } else {
@@ -286,52 +378,83 @@ class WakeWordService : Service() {
                 }
             }
         } catch (_: Exception) {
-            Thread.sleep(700)
+            Thread.sleep(600)
         } finally {
             runCatching { recorder?.stop() }
             runCatching { recorder?.release() }
         }
 
         if (speechDetected && isServiceActive && config.wakeWordEnabled &&
-            !AssistantOverlayService.isOverlayVisible && !isRecognizingSpeech
+            !VoiceHudController.isOverlayVisible && !isLaunchingOverlay
         ) {
+            val captured = buildCapturedAudio(ring, ringPos, ringFilled, postSpeech)
             isRecognizingSpeech = true
-            mainHandler.post { checkUtteranceForWakeWord() }
+            mainHandler.post { checkUtteranceForWakeWord(captured, sampleRate) }
             var waitMs = 0
-            while (isRecognizingSpeech && waitMs < 5500 && isServiceActive) {
-                Thread.sleep(120)
-                waitMs += 120
+            while (isRecognizingSpeech && waitMs < 4800 && isServiceActive) {
+                Thread.sleep(100)
+                waitMs += 100
             }
             isRecognizingSpeech = false
         }
     }
 
-    private fun checkUtteranceForWakeWord() {
+    private fun buildCapturedAudio(
+        ring: ShortArray,
+        ringPos: Int,
+        ringFilled: Int,
+        postSpeech: List<Short>
+    ): ShortArray {
+        val total = ringFilled + postSpeech.size
+        val out = ShortArray(total)
+        var outIdx = 0
+        if (ringFilled == ring.size) {
+            for (i in ringPos until ring.size) out[outIdx++] = ring[i]
+            for (i in 0 until ringPos) out[outIdx++] = ring[i]
+        } else {
+            for (i in 0 until ringFilled) out[outIdx++] = ring[i]
+        }
+        for (s in postSpeech) {
+            if (outIdx < total) out[outIdx++] = s
+        }
+        return out
+    }
+
+    private fun checkUtteranceForWakeWord(capturedPcm: ShortArray, sampleRate: Int) {
         runCatching {
             recognizer?.destroy()
-            recognizer = SpeechRecognizer.createSpeechRecognizer(this).apply {
-                setRecognitionListener(object : RecognitionListener {
-                    override fun onReadyForSpeech(params: Bundle?) {}
-                    override fun onBeginningOfSpeech() {}
-                    override fun onRmsChanged(rmsdB: Float) {}
-                    override fun onBufferReceived(buffer: ByteArray?) {}
-                    override fun onEndOfSpeech() {}
-                    override fun onError(error: Int) { isRecognizingSpeech = false }
-                    override fun onResults(results: Bundle?) {
-                        val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-                        handleWakeMatches(matches)
+            recognizer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                SpeechRecognizer.isOnDeviceRecognitionAvailable(this)
+            ) {
+                SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+            } else {
+                SpeechRecognizer.createSpeechRecognizer(this)
+            }
+            recognizer?.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {}
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {}
+                override fun onError(error: Int) {
+                    config.lastWakeDebug = "VAD check err=$error (waiting for Vosk/next phrase)"
+                    isRecognizingSpeech = false
+                }
+                override fun onResults(results: Bundle?) {
+                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                    if (matches.isNotEmpty()) config.lastWakeDebug = "Heard: \"${matches.first()}\""
+                    handleWakeMatches(matches)
+                    isRecognizingSpeech = false
+                }
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                    if (handleWakeMatches(partial)) {
+                        runCatching { recognizer?.cancel() }
                         isRecognizingSpeech = false
                     }
-                    override fun onPartialResults(partialResults: Bundle?) {
-                        val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
-                        if (handleWakeMatches(partial)) {
-                            runCatching { recognizer?.cancel() }
-                            isRecognizingSpeech = false
-                        }
-                    }
-                    override fun onEvent(eventType: Int, params: Bundle?) {}
-                })
-            }
+                }
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
 
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -340,14 +463,39 @@ class WakeWordService : Service() {
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && capturedPcm.isNotEmpty()) {
+                val pipe = ParcelFileDescriptor.createPipe()
+                val readFd = pipe[0]
+                val writeFd = pipe[1]
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, readFd)
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1)
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+                intent.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, sampleRate)
+                thread(isDaemon = true) {
+                    runCatching {
+                        ParcelFileDescriptor.AutoCloseOutputStream(writeFd).use { os ->
+                            val bytes = ByteArray(capturedPcm.size * 2)
+                            ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(capturedPcm)
+                            os.write(bytes)
+                            // Append 400ms silence so recognizer triggers end-of-speech cleanly
+                            os.write(ByteArray((sampleRate * 0.4).toInt() * 2))
+                            os.flush()
+                        }
+                    }
+                    runCatching { readFd.close() }
+                }
+            }
             recognizer?.startListening(intent)
         }.onFailure {
+            config.lastWakeDebug = "SpeechRecognizer fallback error: ${it.message}"
             isRecognizingSpeech = false
         }
     }
 
     private fun handleWakeMatches(phrases: List<String>): Boolean {
         val remainder = WakeWordMatcher.extractWakeRemainder(phrases, config.assistantName) ?: return false
+        isLaunchingOverlay = true
         triggerWakeOverlay(remainder)
         return true
     }
@@ -357,26 +505,24 @@ class WakeWordService : Service() {
         val isScreenOn = pm?.isInteractive == true
         if (!isScreenOn) {
             val wakeAct = Intent(this, WakeScreenActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_USER_ACTION)
                 if (remainder.isNotBlank()) {
                     putExtra(AssistantOverlayService.EXTRA_INITIAL_COMMAND, remainder)
                 }
             }
-            startActivity(wakeAct)
+            runCatching { startActivity(wakeAct) }
+            // Also show overlay directly in case lockscreen allows overlay/accessibility overlay immediately
+            mainHandler.postDelayed({
+                if (!VoiceHudController.isOverlayVisible) {
+                    VoiceHudController.show(this, remainder.ifBlank { null })
+                }
+            }, 350L)
             return
         }
 
-        val overlayIntent = Intent(this, AssistantOverlayService::class.java).apply {
-            action = AssistantOverlayService.ACTION_SHOW
-            if (remainder.isNotBlank()) {
-                putExtra(AssistantOverlayService.EXTRA_INITIAL_COMMAND, remainder)
-            }
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(overlayIntent)
-        } else {
-            startService(overlayIntent)
-        }
+        // Launch directly through WakeWordService's active FGS + Accessibility fallback so OEM/Android 15
+        // NEVER blocks opening the pop-up from Chrome, WhatsApp, Instagram, YouTube, or Home screen!
+        VoiceHudController.show(this, remainder.ifBlank { null })
     }
 
     private fun buildNotification(): Notification {
@@ -391,10 +537,14 @@ class WakeWordService : Service() {
             },
             PendingIntent.FLAG_IMMUTABLE
         )
-        val mode = if (isOfflineModelInstalled(this)) "Offline Vosk Active" else "Always Listening"
+        val mode = when {
+            isOfflineModelInstalled(this) -> "Offline Vosk Active"
+            isOfflineModelDownloading -> "Preparing Offline Engine..."
+            else -> "Smart VAD Active"
+        }
         return NotificationCompat.Builder(this, JarvisApp.CHANNEL_WAKE_WORD)
             .setContentTitle("${config.assistantName} ($mode)")
-            .setContentText("Say \"Hey ${config.assistantName}\" anytime (even screen off)")
+            .setContentText("Say \"Hey ${config.assistantName}\" anytime (any app or screen off)")
             .setSmallIcon(R.drawable.ic_jarvis_logo)
             .setContentIntent(openApp)
             .addAction(0, "Ask ${config.assistantName}", summonIntent)

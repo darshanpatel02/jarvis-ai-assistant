@@ -43,16 +43,9 @@ class WakeScreenActivity : Activity() {
             runCatching { km.requestDismissKeyguard(this, null) }
         }
 
-        val remainder = intent?.getStringExtra(AssistantOverlayService.EXTRA_INITIAL_COMMAND)
-        if (Settings.canDrawOverlays(this)) {
-            val i = Intent(this, AssistantOverlayService::class.java).apply {
-                action = AssistantOverlayService.ACTION_SHOW
-                if (!remainder.isNullOrBlank()) {
-                    putExtra(AssistantOverlayService.EXTRA_INITIAL_COMMAND, remainder)
-                }
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(i)
-            else startService(i)
+        val remainder = intent?.getStringExtra(com.jarvis.assistant.service.AssistantOverlayService.EXTRA_INITIAL_COMMAND)
+        if (Settings.canDrawOverlays(this) || com.jarvis.assistant.service.AssistantAccessibilityService.isRunning()) {
+            com.jarvis.assistant.service.VoiceHudController.show(applicationContext, remainder)
         } else {
             startActivity(Intent(this, MainActivity::class.java))
         }
