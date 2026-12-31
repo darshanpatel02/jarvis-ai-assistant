@@ -9,6 +9,7 @@ build/
 app/build/
 dist/
 *.apk
+!releases/JarvisAssistant-v1.0.apk
 *.aab
 *.keystore
 *.jks
