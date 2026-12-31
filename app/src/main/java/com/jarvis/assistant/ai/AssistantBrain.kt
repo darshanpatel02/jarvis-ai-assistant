@@ -20,7 +20,8 @@ class AssistantBrain(
         val reply: String,
         val prop: ActionProp = ActionProp.DONE,
         val needsConfirmation: Boolean = false,
-        val shouldStopSession: Boolean = false,
+        val shouldDismissPopup: Boolean = false,
+        val shouldCloseEntireApp: Boolean = false,
         val pendingAsyncAction: (suspend () -> String)? = null
     )
 
@@ -30,22 +31,102 @@ class AssistantBrain(
         "bomb", "weapon", "explosive", "suicide", "self harm"
     )
 
+    /**
+     * Converts Hindi (Devanagari), Kannada, and Gujarati voice transcripts into clean
+     * normalized intent tokens so voice commands work identically regardless of STT script!
+     */
+    fun normalizeVoiceInput(raw: String): String {
+        var s = raw.trim().lowercase()
+        val replacements = listOf(
+            // Apps (Hindi Devanagari)
+            "यूट्यूब" to "youtube", "यू ट्यूब" to "youtube",
+            "व्हाट्सएप" to "whatsapp", "व्हाट्सऐप" to "whatsapp", "वॉट्सऐप" to "whatsapp", "वाट्सऐप" to "whatsapp",
+            "इंस्टाग्राम" to "instagram", "इंस्टा" to "instagram",
+            "गूगल पे" to "google pay", "जीपे" to "google pay",
+            "फोनपे" to "phonepe", "फ़ोनपे" to "phonepe",
+            "पेटीएम" to "paytm",
+            "क्रोम" to "chrome", "गूगल" to "google",
+            "कैमरा" to "camera", "सेटिंग्स" to "settings", "सेटिंग" to "settings",
+            "गैलरी" to "gallery", "मैप्स" to "maps", "प्ले स्टोर" to "play store",
+            // Actions (Hindi Devanagari)
+            "ऐप बंद करो" to "close app", "एप्प बंद करो" to "close app",
+            "असिस्टेंट बंद करो" to "close app", "बंद हो जाओ" to "close app",
+            "टॉर्च ऑन करो" to "torch on", "टॉर्च चालू करो" to "torch on",
+            "फ्लैशलाइट ऑन करो" to "torch on", "फ्लैशलाइट चालू करो" to "torch on",
+            "लाइट ऑन करो" to "torch on", "लाइट चालू करो" to "torch on",
+            "टॉर्च बंद करो" to "torch off", "टॉर्च ऑफ करो" to "torch off",
+            "फ्लैशलाइट बंद करो" to "torch off", "लाइट बंद करो" to "torch off",
+            "आवाज बढ़ाओ" to "volume up", "वॉल्यूम बढ़ाओ" to "volume up",
+            "आवाज कम करो" to "volume down", "वॉल्यूम कम करो" to "volume down",
+            "म्यूट करो" to "mute",
+            "नीचे स्क्रॉल करो" to "scroll down", "स्क्रॉल डाउन" to "scroll down", "नीचे करो" to "scroll down",
+            "ऊपर स्क्रॉल करो" to "scroll up", "स्क्रॉल अप" to "scroll up", "ऊपर करो" to "scroll up",
+            "स्क्रीनशॉट लो" to "screenshot", "स्क्रीनशॉट" to "screenshot",
+            "नोटिफिकेशन पढ़ो" to "read notification", "नोटिफिकेशन" to "notification",
+            "ओटीपी" to "otp", "होम जाओ" to "home", "होम" to "home",
+            "वापस जाओ" to "back", "बैक जाओ" to "back", "बैक" to "back",
+            "खोलो" to "open", "खोल दो" to "open", "खोल" to "open",
+            "चलाओ" to "play", "बजाओ" to "play",
+            "सर्च करो" to "search", "ढूंढो" to "search",
+            "कॉल करो" to "call", "फोन लगाओ" to "call", "फ़ोन लगाओ" to "call",
+            "भेज दो" to "send", "भेजो" to "send", "मैसेज" to "message",
+            "पैसे" to "pay", "पे करो" to "pay", "रुपए" to "", "रुपये" to "",
+            "आधार कार्ड" to "aadhaar", "आधार" to "aadhaar", "पैन कार्ड" to "pan", "पैन" to "pan",
+            "डॉक्यूमेंट" to "document", "फ़ाइल" to "file", "फाइल" to "file",
+            "को" to "ko", "पर" to "on", "में" to "in", "से" to "from",
+            "और" to "and", "फिर" to "then",
+            "बस" to "bas", "बाय" to "bye", "रुक जाओ" to "stop", "बंद" to "close",
+            // Kannada common tokens
+            "ಯೂಟ್ಯೂಬ್" to "youtube", "ವಾಟ್ಸಾಪ್" to "whatsapp", "ಇನ್ಸ್ಟಾಗ್ರಾಮ್" to "instagram",
+            "ತೆರೆ" to "open", "ಓಪನ್ ಮಾಡು" to "open", "ಕರೆ ಮಾಡು" to "call",
+            "ಆಪ್ ಮುಚ್ಚು" to "close app", "ಸಾಕು" to "bas",
+            // Gujarati common tokens
+            "યુટ્યુબ" to "youtube", "વોટ્સએપ" to "whatsapp", "ઇન્સ્ટાગ્રામ" to "instagram",
+            "ખોલો" to "open", "એપ બંધ કરો" to "close app", "બસ" to "bas"
+        )
+        for ((src, dst) in replacements) {
+            if (s.contains(src)) {
+                s = s.replace(src, " $dst ")
+            }
+        }
+        return s.replace(Regex("""\s+"""), " ").trim()
+    }
+
     suspend fun processCommand(
         rawInput: String,
         onStepProgress: (String, ActionProp) -> Unit = { _, _ -> }
     ): BrainResult {
         val text = rawInput.trim()
-        val lower = text.lowercase()
+        val lower = normalizeVoiceInput(text)
         val owner = config.ownerTitle
 
-        // Follow-up stop words (like "bas" / "stop" / "bye" in the video)
-        if (lower in listOf("bas", "stop", "bye", "cancel", "band karo", "saaku", "theek hai", "nothing", "nahi")) {
+        // Complete close of AI Assistant app & services when user says "close app" / "stop assistant"
+        if (lower.contains("close app") || lower.contains("close assistant") ||
+            lower.contains("stop app") || lower.contains("stop assistant") ||
+            lower.contains("exit app") || lower.contains("band karo app") ||
+            lower == "close" || lower == "exit"
+        ) {
             val bye = if (config.language == AssistantLanguage.HINDI) {
-                "ठीक है $owner, जब ज़रूरत हो बुला लेना!"
+                "ठीक है $owner, असिस्टेंट बंद कर रहा हूँ!"
             } else {
-                "Okay $owner, call me whenever you need me!"
+                "Closing assistant app now, $owner!"
             }
-            return BrainResult(reply = bye, prop = ActionProp.DONE, shouldStopSession = true)
+            return BrainResult(
+                reply = bye,
+                prop = ActionProp.DONE,
+                shouldDismissPopup = true,
+                shouldCloseEntireApp = true
+            )
+        }
+
+        // Dismiss floating popup while keeping "Hey Chikku" wake-word alive in background
+        if (lower in listOf("bas", "stop", "bye", "cancel", "saaku", "theek hai", "nothing", "nahi", "hide")) {
+            val bye = if (config.language == AssistantLanguage.HINDI) {
+                "ठीक है $owner, आवाज़ दोगे तो फिर आ जाऊंगी!"
+            } else {
+                "Okay $owner, just call \"Hey ${config.assistantName}\" anytime!"
+            }
+            return BrainResult(reply = bye, prop = ActionProp.DONE, shouldDismissPopup = true)
         }
 
         // Safety gate
@@ -62,40 +143,40 @@ class AssistantBrain(
             !lower.contains("whatsapp") &&
             (lower.contains(" and ") || lower.contains(" then "))
         ) {
-            val parts = text.split(Regex("""\s+(?:and|then)\s+""", RegexOption.IGNORE_CASE))
+            val parts = lower.split(Regex("""\s+(?:and|then)\s+""", RegexOption.IGNORE_CASE))
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
             if (parts.size > 1) {
                 val results = mutableListOf<String>()
                 for (step in parts) {
                     onStepProgress(step, ActionProp.LAPTOP)
-                    val res = processSingleCommand(step, onStepProgress)
-                    if (res.needsConfirmation) return res
+                    val res = processSingleCommand(step, step, onStepProgress)
+                    if (res.needsConfirmation || res.shouldDismissPopup) return res
                     results.add(res.reply)
-                    delay(900)
+                    delay(850)
                 }
                 return BrainResult(results.lastOrNull() ?: config.language.yesPrompt, prop = ActionProp.DONE)
             }
         }
 
-        return processSingleCommand(text, onStepProgress)
+        return processSingleCommand(text, lower, onStepProgress)
     }
 
     private suspend fun processSingleCommand(
-        text: String,
+        rawText: String,
+        lower: String,
         onStepProgress: (String, ActionProp) -> Unit
     ): BrainResult {
-        val lower = text.lowercase()
         val owner = config.ownerTitle
 
         // 1. Custom User Commands
         val customMatch = config.getCustomCommands().firstOrNull {
-            lower.contains(it.triggerPhrase.lowercase())
+            lower.contains(it.triggerPhrase.lowercase()) || rawText.lowercase().contains(it.triggerPhrase.lowercase())
         }
         if (customMatch != null) {
             when (customMatch.actionType) {
                 "OPEN_APP" -> {
-                    onStepProgress("${customMatch.actionTarget} खोल रहा हूं", ActionProp.LAPTOP)
+                    onStepProgress("Opening ${customMatch.actionTarget}...", ActionProp.LAPTOP)
                     phone.openAppByName(customMatch.actionTarget)
                 }
                 "OPEN_SEARCH" -> {
@@ -115,7 +196,7 @@ class AssistantBrain(
             if (lower.contains("otp")) {
                 val otp = phone.getLatestOtpCode()
                 return BrainResult(
-                    reply = if (otp != null) "$owner, your latest OTP notification code is $otp."
+                    reply = if (otp != null) "$owner, your latest OTP code is $otp."
                     else "$owner, I didn't see a recent OTP notification yet.",
                     prop = ActionProp.CAMERA
                 )
@@ -123,7 +204,7 @@ class AssistantBrain(
             return BrainResult(phone.readLatestNotifications(), prop = ActionProp.CAMERA)
         }
 
-        // 3. Share downloaded document / PDF / Aadhaar / PAN to WhatsApp (like 01:20 in reference video!)
+        // 3. Share downloaded document / PDF / Aadhaar / PAN to WhatsApp
         if ((lower.contains("document") || lower.contains("file") || lower.contains("pdf") ||
                 lower.contains("aadhaar") || lower.contains("aadhar") || lower.contains("pan")) &&
             (lower.contains("bhej") || lower.contains("send") || lower.contains("share") || lower.contains("whatsapp"))
@@ -137,35 +218,36 @@ class AssistantBrain(
             }
             if (contactMatch != null) {
                 val cleanName = contactMatch.replaceFirstChar { it.uppercase() }
-                onStepProgress("$cleanName को WhatsApp पर भेज रहा हूं...", ActionProp.WHATSAPP)
+                onStepProgress("Sending to $cleanName on WhatsApp...", ActionProp.WHATSAPP)
                 val msg = phone.shareDownloadToWhatsApp(cleanName, keyword)
                 return BrainResult("$owner, $msg", prop = ActionProp.DONE)
             }
         }
 
-        // 4. YouTube search & play
+        // 4. YouTube search & play (handles "youtube open", "play kesariya on youtube", "youtube chalao")
         if ((lower.contains("youtube") || lower.startsWith("play ")) &&
-            (lower.contains("play ") || lower.contains("search ") || lower.contains("chalao") || lower.contains("haaku"))
+            (lower.contains("play") || lower.contains("search") || lower.contains("chalao") || lower.contains("haaku"))
         ) {
             val query = lower
                 .replace("on youtube", "")
                 .replace("in youtube", "")
-                .replace("youtube me", "")
-                .replace("youtube pe", "")
-                .replace("play ", "")
-                .replace("search ", "")
+                .replace("youtube", "")
+                .replace("play", "")
+                .replace("search", "")
                 .replace("chalao", "")
                 .replace("haaku", "")
                 .trim()
             if (query.isNotEmpty()) {
-                onStepProgress("YouTube खोल रहा हूं...", ActionProp.LAPTOP)
+                onStepProgress("Opening YouTube for $query...", ActionProp.LAPTOP)
                 val msg = phone.automateYouTubeSearchAndPlay(query)
                 return BrainResult("$owner, $msg", prop = ActionProp.DONE)
             }
         }
 
         // 5. WhatsApp text message
-        if (lower.contains("whatsapp") || lower.contains("message ")) {
+        if ((lower.contains("whatsapp") || lower.contains("message")) &&
+            (lower.contains("send") || lower.contains("msg") || lower.contains("message") || lower.contains("saying"))
+        ) {
             val sendMatch = Regex("""(?:send|msg|message)\s+(.+?)\s+(?:to|ko|ge)\s+([a-zA-Z0-9 ]+)""").find(lower)
             val waToMatch = Regex("""whatsapp\s+([a-zA-Z]+)\s+(?:saying|say|that|:)?\s*(.+)""").find(lower)
             if (sendMatch != null) {
@@ -213,45 +295,42 @@ class AssistantBrain(
             }
         }
 
-        // 7. Open ANY installed APK directly by spoken name
+        // 7. Open ANY installed APK (handles BOTH prefix "open youtube" AND Hindi suffix "youtube open" / "whatsapp open")
         val openPrefixes = listOf("open ", "launch ", "start ", "kholo ", "khol ", "tere ", "chalu karo ", "open maadu ")
         for (prefix in openPrefixes) {
             if (lower.startsWith(prefix)) {
                 val appName = lower.removePrefix(prefix).trim()
                 if (appName.isNotEmpty()) {
-                    onStepProgress("$appName खोल रहा हूं", ActionProp.LAPTOP)
+                    onStepProgress("Opening $appName...", ActionProp.LAPTOP)
                     val (_, msg) = phone.openAppByName(appName)
                     return BrainResult("$owner, $msg", prop = ActionProp.DONE)
                 }
             }
         }
-        val openSuffixes = listOf(" kholo", " open maadu", " open karo", " tere", " chalu kar")
+        val openSuffixes = listOf(" open", " kholo", " open maadu", " open karo", " tere", " chalu kar", " launch")
         for (suffix in openSuffixes) {
             if (lower.endsWith(suffix)) {
                 val appName = lower.removeSuffix(suffix).trim()
-                onStepProgress("$appName खोल रहा हूं", ActionProp.LAPTOP)
-                val (_, msg) = phone.openAppByName(appName)
-                return BrainResult("$owner, $msg", prop = ActionProp.DONE)
+                if (appName.isNotEmpty()) {
+                    onStepProgress("Opening $appName...", ActionProp.LAPTOP)
+                    val (_, msg) = phone.openAppByName(appName)
+                    return BrainResult("$owner, $msg", prop = ActionProp.DONE)
+                }
             }
         }
 
         // 8. Web Search
-        if (lower.startsWith("search ") || lower.startsWith("google ")) {
-            val q = text.substringAfter(" ").trim()
+        if (lower.startsWith("search ") || lower.startsWith("google ") || lower.endsWith(" search")) {
+            val q = lower.removePrefix("search ").removePrefix("google ").removeSuffix(" search").trim()
             if (q.isNotEmpty()) {
-                onStepProgress("Chrome खोल रहा हूं", ActionProp.LAPTOP)
+                onStepProgress("Searching Google...", ActionProp.LAPTOP)
                 return BrainResult("$owner, ${phone.webSearch(q)}", prop = ActionProp.DONE)
             }
         }
 
         // 9. Call Contact
-        if (lower.startsWith("call ") || lower.contains("call maadu") || lower.contains("phone lagao") || lower.contains("call karo")) {
-            val target = lower
-                .removePrefix("call ")
-                .replace("call maadu", "")
-                .replace("phone lagao", "")
-                .replace("call karo", "")
-                .trim()
+        if (lower.startsWith("call ") || lower.contains(" call")) {
+            val target = lower.replace("call", "").trim()
             if (target.isNotEmpty()) {
                 val (_, msg) = phone.callContactOrNumber(target)
                 return BrainResult("$owner, $msg", prop = ActionProp.DONE)
@@ -259,11 +338,11 @@ class AssistantBrain(
         }
 
         // 10. Hardware & System Settings
-        if (lower.contains("torch on") || lower.contains("flashlight on") || lower.contains("light on") || lower.contains("torch chalu")) {
+        if (lower.contains("torch on") || lower.contains("flashlight on") || lower.contains("light on")) {
             val (_, msg) = phone.setFlashlight(true)
             return BrainResult("$owner, $msg", prop = ActionProp.DONE)
         }
-        if (lower.contains("torch off") || lower.contains("flashlight off") || lower.contains("light off") || lower.contains("torch band")) {
+        if (lower.contains("torch off") || lower.contains("flashlight off") || lower.contains("light off")) {
             val (_, msg) = phone.setFlashlight(false)
             return BrainResult("$owner, $msg", prop = ActionProp.DONE)
         }
@@ -271,10 +350,10 @@ class AssistantBrain(
         if (lower.contains("bluetooth")) return BrainResult("$owner, ${phone.openSettingScreen(Settings.ACTION_BLUETOOTH_SETTINGS, "Bluetooth")}", prop = ActionProp.DONE)
         if (lower.contains("settings")) return BrainResult("$owner, ${phone.openSettingScreen(Settings.ACTION_SETTINGS, "System")}", prop = ActionProp.DONE)
 
-        if (lower.contains("volume up") || lower.contains("increase volume") || lower.contains("awaaz badhao") || lower.contains("sound jasti")) {
+        if (lower.contains("volume up") || lower.contains("increase volume")) {
             return BrainResult(phone.adjustVolume(AudioManager.ADJUST_RAISE), prop = ActionProp.DONE)
         }
-        if (lower.contains("volume down") || lower.contains("decrease volume") || lower.contains("awaaz kam") || lower.contains("sound kammi")) {
+        if (lower.contains("volume down") || lower.contains("decrease volume")) {
             return BrainResult(phone.adjustVolume(AudioManager.ADJUST_LOWER), prop = ActionProp.DONE)
         }
         if (lower.contains("mute")) return BrainResult(phone.adjustVolume(AudioManager.ADJUST_MUTE), prop = ActionProp.DONE)
@@ -290,11 +369,11 @@ class AssistantBrain(
                 val ok = acc?.goBack() ?: false
                 return BrainResult(if (ok) "Going back." else "Please enable Accessibility permission first, $owner.", prop = ActionProp.DONE)
             }
-            lower.contains("next reel") || lower.contains("scroll down") || lower.contains("niche") || lower.contains("swipe up") -> {
+            lower.contains("next reel") || lower.contains("scroll down") || lower.contains("swipe up") -> {
                 val ok = acc?.scrollScreen(true) ?: false
                 return BrainResult(if (ok) "Scrolling down, $owner." else "Enable Accessibility permission first, $owner.", prop = ActionProp.DONE)
             }
-            lower.contains("previous reel") || lower.contains("scroll up") || lower.contains("upar") || lower.contains("swipe down") -> {
+            lower.contains("previous reel") || lower.contains("scroll up") || lower.contains("swipe down") -> {
                 val ok = acc?.scrollScreen(false) ?: false
                 return BrainResult(if (ok) "Scrolling up, $owner." else "Enable Accessibility permission first, $owner.", prop = ActionProp.DONE)
             }
@@ -303,21 +382,21 @@ class AssistantBrain(
                 return BrainResult(if (ok) "Liked it, $owner!" else "Enable Accessibility permission first, $owner.", prop = ActionProp.DONE)
             }
             lower.contains("screenshot") -> {
-                onStepProgress("स्क्रीनशॉट ले रहा हूं...", ActionProp.CAMERA)
+                onStepProgress("Taking screenshot...", ActionProp.CAMERA)
                 val ok = acc?.takeScreenshot() ?: false
                 return BrainResult(if (ok) "Screenshot captured, $owner." else "Enable Accessibility permission first, $owner.", prop = ActionProp.DONE)
             }
             lower.contains("read screen") || lower.contains("what is on screen") -> {
-                onStepProgress("स्क्रीन पढ़ रहा हूं...", ActionProp.CAMERA)
+                onStepProgress("Reading screen...", ActionProp.CAMERA)
                 return BrainResult(acc?.readScreenSummary() ?: "Enable Accessibility permission first, $owner.", prop = ActionProp.DONE)
             }
             lower.startsWith("tap ") || lower.startsWith("click ") -> {
-                val target = text.substringAfter(" ").trim()
+                val target = rawText.substringAfter(" ").trim()
                 val ok = acc?.clickByText(target) ?: false
                 return BrainResult(if (ok) "Tapped $target." else "Couldn't find $target on screen, $owner.", prop = ActionProp.DONE)
             }
             lower.startsWith("type ") -> {
-                val toType = text.substringAfter(" ").trim()
+                val toType = rawText.substringAfter(" ").trim()
                 val ok = acc?.typeTextInFocusedOrIndex(toType, submitIme = false) ?: false
                 return BrainResult(if (ok) "Typed $toType." else "No text input box is open right now, $owner.", prop = ActionProp.DONE)
             }
@@ -334,26 +413,35 @@ class AssistantBrain(
             }
         }
 
-        // 13. Any complex / browser / multi-step goal -> Full Autonomous AI Agent!
-        if (config.geminiApiKey.isNotBlank()) {
-            if (acc != null) {
-                val resultMsg = agentLoop.runAutonomousGoal(text, onStepProgress)
-                return BrainResult(resultMsg, prop = ActionProp.DONE)
-            }
-            val aiReply = GeminiClient.ask(config, text)
-            if (!aiReply.isNullOrBlank()) return BrainResult(aiReply, prop = ActionProp.DONE)
-        }
-
+        // 13. Match installed app name directly even without "open"
         val appMatch = phone.listLaunchableApps().firstOrNull {
             lower == it.label.lowercase() || lower.contains(it.label.lowercase())
         }
-        if (appMatch != null) {
+        if (appMatch != null && config.geminiApiKey.isBlank()) {
             val (_, msg) = phone.openAppByName(appMatch.label)
             return BrainResult("$owner, $msg", prop = ActionProp.DONE)
         }
 
+        // 14. Autonomous AI Agent for complex tasks when API key is provided
+        if (config.geminiApiKey.isNotBlank()) {
+            if (acc != null) {
+                val resultMsg = agentLoop.runAutonomousGoal(rawText, onStepProgress)
+                return BrainResult(resultMsg, prop = ActionProp.DONE)
+            }
+            val aiResp = GeminiClient.ask(config, rawText)
+            if (!aiResp.text.isNullOrBlank()) return BrainResult(aiResp.text, prop = ActionProp.DONE)
+            if (appMatch != null) {
+                val (_, msg) = phone.openAppByName(appMatch.label)
+                return BrainResult("$owner, $msg", prop = ActionProp.DONE)
+            }
+            return BrainResult(
+                reply = "$owner, ${aiResp.errorMessage ?: "please check your API key"}",
+                prop = ActionProp.DONE
+            )
+        }
+
         return BrainResult(
-            reply = "$owner, I heard \"$text\". Add a Gemini or Groq API key in Voice & AI so I can automate any custom web/app task like downloading documents and sending them!",
+            reply = "$owner, I heard \"$rawText\". Say e.g. 'Open YouTube', 'Torch on', 'Call Mom', or 'Close app'. Add an API key in Voice & AI for custom multi-step app tasks.",
             prop = ActionProp.DONE
         )
     }

@@ -44,16 +44,17 @@ enum class AssistantLanguage(
     val nativeName: String,
     val yesPrompt: String,
     val listeningLabel: String,
-    val followUpHint: String
+    val followUpHint: String,
+    val wakeGreeting: String
 ) {
-    ENGLISH_IN("en-IN", "English (India)", "English", "Okay Boss!", "Listening...", "Say the next thing, or \"stop\""),
-    HINDI("hi-IN", "Hindi", "हिन्दी", "ठीक है बॉस!", "सुन रहा हूँ...", "अगला काम बोलो, या \"बस\""),
-    KANNADA("kn-IN", "Kannada", "ಕನ್ನಡ", "ಸರಿ ಬಾಸ್!", "ಕೇಳುತ್ತಿದ್ದೇನೆ...", "ಮುಂದಿನ ಕೆಲಸ ಹೇಳಿ, ಅಥವಾ \"ಸಾಕು\""),
-    GUJARATI("gu-IN", "Gujarati", "ગુજરાતી", "બરાબર બોસ!", "સાંભળી રહ્યો છું...", "આગળનું કામ કહો, અથવા \"બસ\""),
-    TAMIL("ta-IN", "Tamil", "தமிழ்", "சரி பாஸ்!", "கேட்கிறேன்...", "அடுத்த வேலையைச் சொல்லுங்கள்"),
-    TELUGU("te-IN", "Telugu", "తెలుగు", "సరే బాస్!", "వింటున్నాను...", "తర్వాతి పని చెప్పండి"),
-    MARATHI("mr-IN", "Marathi", "मराठी", "ठीक आहे बॉस!", "ऐकत आहे...", "पुढचे काम सांगा, किंवा \"बस\""),
-    BENGALI("bn-IN", "Bengali", "বাংলা", "ঠিক আছে বস!", "শুনছি...", "পরের কাজ বলুন, বা \"ব্যস\"")
+    ENGLISH_IN("en-IN", "English (India)", "English", "Okay Boss!", "Listening...", "Say next command, or \"bas\"", "Yes Boss, what can I do for you?"),
+    HINDI("hi-IN", "Hindi", "हिन्दी", "ठीक है बॉस!", "सुन रहा हूँ...", "अगला काम बोलो, या \"बस\"", "हाँ बॉस, बोलिए क्या करना है?"),
+    KANNADA("kn-IN", "Kannada", "ಕನ್ನಡ", "ಸರಿ ಬಾಸ್!", "ಕೇಳುತ್ತಿದ್ದೇನೆ...", "ಮುಂದಿನ ಕೆಲಸ ಹೇಳಿ, ಅಥವಾ \"ಸಾಕು\"", "ಹೌದು ಬಾಸ್, ಏನು ಮಾಡಬೇಕು ಹೇಳಿ?"),
+    GUJARATI("gu-IN", "Gujarati", "ગુજરાતી", "બરાબર બોસ!", "સાંભળી રહ્યો છું...", "આગળનું કામ કહો, અથવા \"બસ\"", "હા બોસ, બોલો શું કરવાનું છે?"),
+    TAMIL("ta-IN", "Tamil", "தமிழ்", "சரி பாஸ்!", "கேட்கிறேன்...", "அடுத்த வேலையைச் சொல்லுங்கள்", "சொல்லுங்க பாஸ், என்ன செய்ய வேண்டும்?"),
+    TELUGU("te-IN", "Telugu", "తెలుగు", "సరే బాస్!", "వింటున్నాను...", "తర్వాతి పని చెప్పండి", "చెప్పండి బాస్, ఏం చేయాలి?"),
+    MARATHI("mr-IN", "Marathi", "मराठी", "ठीक आहे बॉस!", "ऐकत आहे...", "पुढचे काम सांगा, किंवा \"बस\"", "हो बॉस, बोला काय करायचे?"),
+    BENGALI("bn-IN", "Bengali", "বাংলা", "ঠিক আছে বস!", "শুনছি...", "পরের কাজ বলুন, বা \"ব্যস\"", "হ্যাঁ বস, বলুন কী করতে হবে?")
 }
 
 data class CustomCommand(

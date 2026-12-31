@@ -1,7 +1,11 @@
 package com.jarvis.assistant
 
 import android.Manifest
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -22,7 +26,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -38,7 +41,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import com.jarvis.assistant.ai.AssistantBrain
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.jarvis.assistant.control.PhoneController
 import com.jarvis.assistant.data.*
 import com.jarvis.assistant.service.AssistantAccessibilityService
@@ -47,11 +53,26 @@ import com.jarvis.assistant.service.AssistantOverlayService
 import com.jarvis.assistant.service.WakeWordService
 import com.jarvis.assistant.ui.overlay.AssistantCharacterView
 import com.jarvis.assistant.voice.VoiceTtsManager
-import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    private var closeReceiver: BroadcastReceiver? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        closeReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                finishAndRemoveTask()
+            }
+        }
+        val filter = IntentFilter(AssistantOverlayService.BROADCAST_CLOSE_APP)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(closeReceiver, filter, RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(closeReceiver, filter)
+        }
+
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
@@ -70,16 +91,20 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onDestroy() {
+        closeReceiver?.let { runCatching { unregisterReceiver(it) } }
+        super.onDestroy()
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AssistantStudioScreen() {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
     val config = remember { AssistantConfig(context) }
     val phoneController = remember { PhoneController(context) }
-    val brain = remember { AssistantBrain(context, config) }
     val installedApps = remember { phoneController.listLaunchableApps() }
 
     var speakingAnim by remember { mutableStateOf(false) }
@@ -95,7 +120,6 @@ fun AssistantStudioScreen() {
     var edgeGlowEnabled by remember { mutableStateOf(config.edgeGlowEnabled) }
     var continuousFollowUp by remember { mutableStateOf(config.continuousFollowUp) }
     var bubbleSizeDp by remember { mutableIntStateOf(config.bubbleSizeDp) }
-    var showBubble by remember { mutableStateOf(config.showFloatingBubble) }
 
     var selectedVoice by remember { mutableStateOf(config.voicePreset) }
     var selectedSysVoice by remember { mutableStateOf(config.selectedSystemVoiceName) }
@@ -110,8 +134,6 @@ fun AssistantStudioScreen() {
     var aiModelName by remember { mutableStateOf(config.aiModelName) }
 
     var customCommands by remember { mutableStateOf(config.getCustomCommands()) }
-    var testCommandText by remember { mutableStateOf("") }
-    var inAppReply by remember { mutableStateOf("Ready to handle everything on your phone, ${config.ownerTitle}.") }
     var appFilter by remember { mutableStateOf("") }
 
     var newTrigger by remember { mutableStateOf("") }
@@ -119,9 +141,108 @@ fun AssistantStudioScreen() {
     var newActionTarget by remember { mutableStateOf("") }
     var newReply by remember { mutableStateOf("") }
 
+    // Live reactive permission & service status refreshed every time user returns from Settings
+    var isRunning by remember { mutableStateOf(WakeWordService.isRunning || AssistantOverlayService.isOverlayVisible) }
+    var canDrawOverlay by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    var accessibilityReady by remember { mutableStateOf(AssistantAccessibilityService.isRunning()) }
+    var notifReady by remember { mutableStateOf(AssistantNotificationService.isConnected) }
+    var batteryIgnored by remember {
+        val pm = context.getSystemService(PowerManager::class.java)
+        mutableStateOf(pm?.isIgnoringBatteryOptimizations(context.packageName) == true)
+    }
+    var guidedSetupActive by remember { mutableStateOf(false) }
+
+    fun refreshStatus() {
+        canDrawOverlay = Settings.canDrawOverlays(context)
+        accessibilityReady = AssistantAccessibilityService.isRunning()
+        notifReady = AssistantNotificationService.isConnected
+        val pm = context.getSystemService(PowerManager::class.java)
+        batteryIgnored = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+        isRunning = WakeWordService.isRunning || AssistantOverlayService.isOverlayVisible
+    }
+
+    fun startServicesNow() {
+        config.wakeWordEnabled = true
+        wakeEnabled = true
+        val wakeIntent = Intent(context, WakeWordService::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(wakeIntent)
+        else context.startService(wakeIntent)
+
+        if (Settings.canDrawOverlays(context)) {
+            val overlayIntent = Intent(context, AssistantOverlayService::class.java).apply {
+                action = AssistantOverlayService.ACTION_SHOW
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(overlayIntent)
+            else context.startService(overlayIntent)
+        }
+        isRunning = true
+    }
+
+    fun stopServicesCompletely() {
+        context.stopService(Intent(context, WakeWordService::class.java))
+        val stopOverlay = Intent(context, AssistantOverlayService::class.java).apply {
+            action = AssistantOverlayService.ACTION_STOP_ALL
+        }
+        runCatching { context.startService(stopOverlay) }
+        context.stopService(Intent(context, AssistantOverlayService::class.java))
+        isRunning = false
+    }
+
+    fun runNextGuidedSetupStep() {
+        refreshStatus()
+        when {
+            !canDrawOverlay -> {
+                context.startActivity(
+                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+                )
+            }
+            !accessibilityReady -> {
+                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+            !batteryIgnored -> {
+                runCatching {
+                    context.startActivity(
+                        Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))
+                    )
+                }.onFailure {
+                    guidedSetupActive = false
+                    startServicesNow()
+                }
+            }
+            else -> {
+                guidedSetupActive = false
+                startServicesNow()
+            }
+        }
+    }
+
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) {}
+    ) {
+        if (guidedSetupActive) {
+            runNextGuidedSetupStep()
+        }
+    }
+
+    // Automatically resume guided access setup when user returns from System Settings!
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refreshStatus()
+                if (guidedSetupActive) {
+                    if (canDrawOverlay && accessibilityReady && batteryIgnored) {
+                        guidedSetupActive = false
+                        startServicesNow()
+                    } else if (!canDrawOverlay || !accessibilityReady) {
+                        // Wait on screen so user isn't trapped in an infinite Settings loop if they backed out,
+                        // and show one-tap Continue button + Restricted Settings tip
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val galleryLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -138,7 +259,7 @@ fun AssistantStudioScreen() {
     }
 
     fun refreshOverlayStyle() {
-        if (Settings.canDrawOverlays(context)) {
+        if (Settings.canDrawOverlays(context) && AssistantOverlayService.isOverlayVisible) {
             val i = Intent(context, AssistantOverlayService::class.java).apply {
                 action = AssistantOverlayService.ACTION_REFRESH_STYLE
             }
@@ -160,23 +281,6 @@ fun AssistantStudioScreen() {
                             fontSize = 11.5.sp,
                             color = Color(0xFF94A3B8)
                         )
-                    }
-                },
-                actions = {
-                    IconButton(onClick = {
-                        if (!Settings.canDrawOverlays(context)) {
-                            context.startActivity(
-                                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
-                            )
-                        } else {
-                            val i = Intent(context, AssistantOverlayService::class.java).apply {
-                                action = AssistantOverlayService.ACTION_SHOW
-                            }
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(i)
-                            else context.startService(i)
-                        }
-                    }) {
-                        Icon(Icons.Default.AutoAwesome, contentDescription = "Wake Now", tint = primaryAccent)
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF0B1221))
@@ -252,103 +356,123 @@ fun AssistantStudioScreen() {
                                             AssistantCharacterView.ActionProp.HEADPHONES
                                         }
                                     },
-                                    modifier = Modifier.size(180.dp)
+                                    modifier = Modifier.size(185.dp)
                                 )
                                 Text(selectedCharacter.displayName, fontWeight = FontWeight.Bold, fontSize = 18.sp)
                                 Text(
-                                    "Say \"Hey $assistantName\" for Rainbow Edge Glow + Live Control",
-                                    color = primaryAccent,
-                                    fontSize = 12.sp
+                                    if (isRunning) "Voice Active • Say \"Hey $assistantName\" anytime"
+                                    else "Tap START to enable all access & voice wake-up",
+                                    color = if (isRunning) Color(0xFF4ADE80) else primaryAccent,
+                                    fontSize = 12.5.sp
                                 )
                                 Spacer(Modifier.height(14.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+
+                                // Big Primary START / STOP Button
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
                                     Button(
                                         onClick = {
-                                            if (!Settings.canDrawOverlays(context)) {
-                                                context.startActivity(
-                                                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
-                                                )
-                                            } else {
-                                                val i = Intent(context, AssistantOverlayService::class.java).apply {
-                                                    action = AssistantOverlayService.ACTION_SHOW
-                                                }
-                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(i)
-                                                else context.startService(i)
-                                            }
-                                        }
-                                    ) {
-                                        Icon(Icons.Default.AutoAwesome, contentDescription = null)
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("Wake Overlay")
-                                    }
-                                    OutlinedButton(
-                                        onClick = {
+                                            guidedSetupActive = true
                                             val perms = mutableListOf(
                                                 Manifest.permission.RECORD_AUDIO,
                                                 Manifest.permission.READ_CONTACTS,
                                                 Manifest.permission.CALL_PHONE,
-                                                Manifest.permission.SEND_SMS
+                                                Manifest.permission.SEND_SMS,
+                                                Manifest.permission.CAMERA
                                             )
                                             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                                 perms.add(Manifest.permission.POST_NOTIFICATIONS)
                                             }
-                                            permLauncher.launch(perms.toTypedArray())
-                                            val wakeIntent = Intent(context, WakeWordService::class.java)
-                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(wakeIntent)
-                                            else context.startService(wakeIntent)
-                                        }
+                                            val missingRuntime = perms.any {
+                                                ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+                                            }
+                                            if (missingRuntime) {
+                                                permLauncher.launch(perms.toTypedArray())
+                                            } else {
+                                                runNextGuidedSetupStep()
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF22C55E))
                                     ) {
-                                        Icon(Icons.Default.Mic, contentDescription = null)
+                                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = Color.Black)
                                         Spacer(Modifier.width(6.dp))
-                                        Text("Wake Listener")
+                                        Text("START", fontWeight = FontWeight.Bold, color = Color.Black)
+                                    }
+
+                                    Button(
+                                        onClick = {
+                                            guidedSetupActive = false
+                                            stopServicesCompletely()
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
+                                    ) {
+                                        Icon(Icons.Default.Stop, contentDescription = null, tint = Color.White)
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("STOP", fontWeight = FontWeight.Bold, color = Color.White)
                                     }
                                 }
                             }
                         }
                     }
 
+                    // Show Android 13+ Restricted Settings Tip when Accessibility isn't enabled yet
+                    if (!accessibilityReady || !canDrawOverlay) {
+                        item {
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1B2E)),
+                                shape = RoundedCornerShape(16.dp)
+                            ) {
+                                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        "One-Time Phone Access Setup",
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFFFACC15)
+                                    )
+                                    Text(
+                                        "Android requires you to toggle Overlay & Accessibility once. If Accessibility is greyed out on Android 13+, tap 'App Info' -> ⋮ (top right) -> 'Allow restricted settings' first.",
+                                        fontSize = 12.sp,
+                                        color = Color(0xFFCBD5E1)
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (!canDrawOverlay) {
+                                            Button(onClick = {
+                                                context.startActivity(
+                                                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
+                                                )
+                                            }) { Text("Allow Overlay", fontSize = 11.5.sp) }
+                                        }
+                                        if (!accessibilityReady) {
+                                            Button(onClick = {
+                                                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                            }) { Text("Enable Accessibility", fontSize = 11.5.sp) }
+                                        }
+                                        OutlinedButton(onClick = {
+                                            context.startActivity(
+                                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+                                            )
+                                        }) { Text("App Info", fontSize = 11.5.sp) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Voice-Only Capabilities Guide
                     item {
                         Card(
                             colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
                             shape = RoundedCornerShape(18.dp)
                         ) {
-                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text("Give $assistantName Any Command", fontWeight = FontWeight.Bold)
-                                Text(inAppReply, fontSize = 13.sp, color = Color(0xFFCBD5E1))
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    OutlinedTextField(
-                                        value = testCommandText,
-                                        onValueChange = { testCommandText = it },
-                                        placeholder = { Text("Type any command in Hindi, Kannada, Gujarati, English...") },
-                                        modifier = Modifier.weight(1f),
-                                        singleLine = true
-                                    )
-                                    Spacer(Modifier.width(8.dp))
-                                    IconButton(
-                                        onClick = {
-                                            val cmd = testCommandText.trim()
-                                            if (cmd.isNotEmpty()) {
-                                                testCommandText = ""
-                                                if (Settings.canDrawOverlays(context)) {
-                                                    val i = Intent(context, AssistantOverlayService::class.java).apply {
-                                                        action = AssistantOverlayService.ACTION_SHOW
-                                                        putExtra(AssistantOverlayService.EXTRA_INITIAL_COMMAND, cmd)
-                                                    }
-                                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(i)
-                                                    else context.startService(i)
-                                                } else {
-                                                    scope.launch {
-                                                        val res = brain.processCommand(cmd) { msg, _ -> inAppReply = msg }
-                                                        inAppReply = res.reply
-                                                        tts.speak(res.reply)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    ) {
-                                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Run", tint = primaryAccent)
-                                    }
-                                }
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("Pure Voice Commands (Speak Anytime)", fontWeight = FontWeight.Bold)
+                                Text("• \"Hey $assistantName\" → Automatically pops up & asks \"What can I do?\"", fontSize = 12.5.sp, color = Color(0xFFCBD5E1))
+                                Text("• \"Open YouTube / WhatsApp / Instagram / Google Pay\"", fontSize = 12.5.sp, color = Color(0xFFCBD5E1))
+                                Text("• \"यूट्यूब खोलो\" / \"टॉर्च ऑन करो\" / \"कॉल मॉम\"", fontSize = 12.5.sp, color = Color(0xFFCBD5E1))
+                                Text("• \"Close app\" / tap Character Pop-Up → Completely closes overlay", fontSize = 12.5.sp, color = Color(0xFFCBD5E1))
                             }
                         }
                     }
@@ -425,7 +549,7 @@ fun AssistantStudioScreen() {
                             shape = RoundedCornerShape(18.dp)
                         ) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text("Screen Edge Glow & Floating HUD", fontWeight = FontWeight.Bold)
+                                Text("Screen Edge Glow & Character Size", fontWeight = FontWeight.Bold)
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     items(HudTheme.entries) { theme ->
                                         FilterChip(
@@ -454,22 +578,7 @@ fun AssistantStudioScreen() {
                                         }
                                     )
                                 }
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text("Keep Floating Character Docked")
-                                    Switch(
-                                        checked = showBubble,
-                                        onCheckedChange = {
-                                            showBubble = it
-                                            config.showFloatingBubble = it
-                                            refreshOverlayStyle()
-                                        }
-                                    )
-                                }
-                                Text("Floating Character Size: ${bubbleSizeDp}dp", fontSize = 13.sp)
+                                Text("Character Pop-Up Size: ${bubbleSizeDp}dp", fontSize = 13.sp)
                                 Slider(
                                     value = bubbleSizeDp.toFloat(),
                                     onValueChange = {
@@ -490,7 +599,7 @@ fun AssistantStudioScreen() {
                             shape = RoundedCornerShape(18.dp)
                         ) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text("Identity & Continuous Conversation", fontWeight = FontWeight.Bold)
+                                Text("Identity & Wake Name", fontWeight = FontWeight.Bold)
                                 OutlinedTextField(
                                     value = assistantName,
                                     onValueChange = { assistantName = it; config.assistantName = it },
@@ -594,7 +703,7 @@ fun AssistantStudioScreen() {
                                 Text("Speed: ${"%.2f".format(speed)}x", fontSize = 13.sp)
                                 Slider(value = speed, onValueChange = { speed = it; config.customSpeed = it }, valueRange = 0.5f..2.0f)
                                 Button(
-                                    onClick = { tts.speak("Hello $ownerTitle! Main $assistantName hoon, aapke har kaam ke liye taiyar!") }
+                                    onClick = { tts.speak(config.language.wakeGreeting) }
                                 ) {
                                     Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = null)
                                     Spacer(Modifier.width(6.dp))
@@ -611,11 +720,6 @@ fun AssistantStudioScreen() {
                         ) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 Text("Autonomous AI Agent Key (Gemini or Groq/OpenAI)", fontWeight = FontWeight.Bold)
-                                Text(
-                                    "Add a free Google Gemini or Groq API key so $assistantName can open Chrome, navigate websites, read screens, and complete multi-step tasks across any APK automatically.",
-                                    fontSize = 12.sp,
-                                    color = Color(0xFF94A3B8)
-                                )
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     FilterChip(
                                         selected = aiProvider == "GEMINI",
@@ -658,12 +762,6 @@ fun AssistantStudioScreen() {
 
                 else -> {
                     item {
-                        val canDrawOverlay = Settings.canDrawOverlays(context)
-                        val accessibilityReady = AssistantAccessibilityService.isRunning()
-                        val notifReady = AssistantNotificationService.isConnected
-                        val pm = context.getSystemService(PowerManager::class.java)
-                        val batteryIgnored = pm?.isIgnoringBatteryOptimizations(context.packageName) == true
-
                         Card(
                             colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
                             shape = RoundedCornerShape(18.dp)
@@ -679,9 +777,7 @@ fun AssistantStudioScreen() {
                                     context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                                 }
                                 PermissionRow("Notification & OTP Reader", notifReady) {
-                                    runCatching {
-                                        context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                                    }
+                                    runCatching { context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
                                 }
                                 PermissionRow("Battery Unrestricted (Background)", batteryIgnored) {
                                     runCatching {
@@ -698,7 +794,7 @@ fun AssistantStudioScreen() {
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text("Silent Wake-Word Detection")
+                                    Text("Background Wake-Word Listening")
                                     Switch(
                                         checked = wakeEnabled,
                                         onCheckedChange = { wakeEnabled = it; config.wakeWordEnabled = it }

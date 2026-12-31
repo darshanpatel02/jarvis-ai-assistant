@@ -23,15 +23,24 @@ import com.jarvis.assistant.JarvisApp
 import com.jarvis.assistant.MainActivity
 import com.jarvis.assistant.R
 import com.jarvis.assistant.data.AssistantConfig
+import com.jarvis.assistant.voice.WakeWordMatcher
 import kotlin.concurrent.thread
+import kotlin.math.max
 import kotlin.math.sqrt
 
 /**
- * Silent AudioRecord VAD (Voice Activity Detection) background listener.
- * Never triggers Google SpeechRecognizer in an infinite noisy loop; only invokes
- * SpeechRecognizer for 1 utterance when human speech energy is detected.
+ * Reliable adaptive-VAD background Wake Word listener.
+ * Uses adaptive noise-floor Voice Activity Detection via AudioRecord and checks speech
+ * with Google SpeechRecognizer (without forcing broken offline-only flags) + phonetic
+ * multilingual WakeWordMatcher so "Hey Chikku" / "Hey Chikki" / "Hey Jarvis" wakes like Hey Google.
  */
 class WakeWordService : Service() {
+
+    companion object {
+        @Volatile
+        var isRunning = false
+            private set
+    }
 
     private lateinit var config: AssistantConfig
     private var recognizer: SpeechRecognizer? = null
@@ -43,18 +52,20 @@ class WakeWordService : Service() {
     override fun onCreate() {
         super.onCreate()
         config = AssistantConfig(this)
+        isRunning = true
         startForeground(101, buildNotification())
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!isServiceActive) {
             isServiceActive = true
-            startSilentVadLoop()
+            isRunning = true
+            startAdaptiveVadLoop()
         }
         return START_STICKY
     }
 
-    private fun startSilentVadLoop() {
+    private fun startAdaptiveVadLoop() {
         thread(isDaemon = true, name = "JarvisVadThread") {
             val sampleRate = 16000
             val minBuf = AudioRecord.getMinBufferSize(
@@ -63,20 +74,22 @@ class WakeWordService : Service() {
                 AudioFormat.ENCODING_PCM_16BIT
             ).coerceAtLeast(3200)
             val buffer = ShortArray(minBuf / 2)
+            var noiseFloor = 180.0
 
             while (isServiceActive) {
                 if (!config.wakeWordEnabled || AssistantOverlayService.isOverlayVisible || isRecognizingSpeech) {
-                    Thread.sleep(450)
+                    Thread.sleep(350)
                     continue
                 }
                 if (ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
                     != PackageManager.PERMISSION_GRANTED
                 ) {
-                    Thread.sleep(1500)
+                    Thread.sleep(1200)
                     continue
                 }
 
                 var recorder: AudioRecord? = null
+                var speechDetected = false
                 try {
                     recorder = AudioRecord(
                         MediaRecorder.AudioSource.VOICE_RECOGNITION,
@@ -103,35 +116,37 @@ class WakeWordService : Service() {
                                 sumSq += s * s
                             }
                             val rms = sqrt(sumSq / read)
-                            if (rms > config.vadSensitivity) {
+                            val threshold = max(340.0, noiseFloor * 2.1).coerceAtMost(config.vadSensitivity.toDouble())
+                            if (rms > threshold) {
                                 speechFrames++
                                 if (speechFrames >= 2) {
-                                    // Speech detected! Release AudioRecord & verify wake word once.
+                                    speechDetected = true
                                     break
                                 }
                             } else {
                                 speechFrames = 0
+                                noiseFloor = noiseFloor * 0.94 + rms * 0.06
                             }
                         }
                     }
                 } catch (_: Exception) {
-                    Thread.sleep(800)
+                    Thread.sleep(700)
                 } finally {
                     runCatching { recorder?.stop() }
                     runCatching { recorder?.release() }
                 }
 
-                if (isServiceActive && config.wakeWordEnabled &&
+                if (speechDetected && isServiceActive && config.wakeWordEnabled &&
                     !AssistantOverlayService.isOverlayVisible && !isRecognizingSpeech
                 ) {
                     isRecognizingSpeech = true
                     mainHandler.post { checkUtteranceForWakeWord() }
-                    // Wait until recognizer finishes before reopening VAD
                     var waitMs = 0
-                    while (isRecognizingSpeech && waitMs < 6500 && isServiceActive) {
-                        Thread.sleep(150)
-                        waitMs += 150
+                    while (isRecognizingSpeech && waitMs < 6000 && isServiceActive) {
+                        Thread.sleep(120)
+                        waitMs += 120
                     }
+                    isRecognizingSpeech = false
                 }
             }
         }
@@ -166,11 +181,13 @@ class WakeWordService : Service() {
                 })
             }
 
+            // Use selected language (or en-IN when English) WITHOUT forcing broken offline-only flag
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, config.language.code)
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "en-IN")
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
             }
             recognizer?.startListening(intent)
         }.onFailure {
@@ -179,28 +196,19 @@ class WakeWordService : Service() {
     }
 
     private fun handleWakeMatches(phrases: List<String>): Boolean {
-        val name = config.assistantName.lowercase()
-        val triggers = listOf("hey $name", "ok $name", "hi $name", "hello $name", name)
-        for (phrase in phrases) {
-            val lower = phrase.lowercase()
-            val matched = triggers.firstOrNull { lower.contains(it) }
-            if (matched != null) {
-                val remainder = lower.substringAfter(matched).trim()
-                val overlayIntent = Intent(this, AssistantOverlayService::class.java).apply {
-                    action = AssistantOverlayService.ACTION_SHOW
-                    if (remainder.isNotBlank()) {
-                        putExtra(AssistantOverlayService.EXTRA_INITIAL_COMMAND, remainder)
-                    }
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    startForegroundService(overlayIntent)
-                } else {
-                    startService(overlayIntent)
-                }
-                return true
+        val remainder = WakeWordMatcher.extractWakeRemainder(phrases, config.assistantName) ?: return false
+        val overlayIntent = Intent(this, AssistantOverlayService::class.java).apply {
+            action = AssistantOverlayService.ACTION_SHOW
+            if (remainder.isNotBlank()) {
+                putExtra(AssistantOverlayService.EXTRA_INITIAL_COMMAND, remainder)
             }
         }
-        return false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(overlayIntent)
+        } else {
+            startService(overlayIntent)
+        }
+        return true
     }
 
     private fun buildNotification(): Notification {
@@ -216,16 +224,17 @@ class WakeWordService : Service() {
             PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(this, JarvisApp.CHANNEL_WAKE_WORD)
-            .setContentTitle("${config.assistantName} Wake Listener")
-            .setContentText("Say \"Hey ${config.assistantName}\" or tap Summon")
+            .setContentTitle("${config.assistantName} is listening")
+            .setContentText("Say \"Hey ${config.assistantName}\" anytime")
             .setSmallIcon(R.drawable.ic_jarvis_logo)
             .setContentIntent(openApp)
-            .addAction(0, "Summon", summonIntent)
+            .addAction(0, "Ask ${config.assistantName}", summonIntent)
             .build()
     }
 
     override fun onDestroy() {
         isServiceActive = false
+        isRunning = false
         mainHandler.post { recognizer?.destroy() }
         super.onDestroy()
     }

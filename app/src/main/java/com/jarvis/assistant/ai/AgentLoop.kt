@@ -19,7 +19,7 @@ class AgentLoop(
     ): String {
         isCancelled = false
         val acc = phone.accessibility()
-            ?: return "${config.ownerTitle}, please enable Accessibility permission first so I can control your phone."
+            ?: return "${config.ownerTitle}, please turn on Accessibility access first so I can control all apps."
 
         val appsSample = phone.listLaunchableApps()
             .take(35)
@@ -37,20 +37,27 @@ class AgentLoop(
                 return "${config.ownerTitle}, there is a CAPTCHA on screen. Please complete it and tell me to continue."
             }
 
-            onStepProgress("स्क्रीन देख रहा हूं...", ActionProp.CAMERA)
+            onStepProgress("Reading screen...", ActionProp.CAMERA)
             val uiTree = acc.formatUiTreeForLlm(42)
             val notifSummary = AssistantNotificationService.getRecent(4)
                 .joinToString(" | ") { "${it.title}: ${it.text.take(60)}" }
                 .ifBlank { "none" }
 
-            val plan = GeminiClient.planNextPhoneStep(
+            val (plan, err) = GeminiClient.planNextPhoneStep(
                 config = config,
                 goal = goal,
                 uiTreeText = uiTree,
                 installedAppsSample = appsSample,
                 notificationsSummary = notifSummary,
                 historyText = history.joinToString(" -> ").ifBlank { "start" }
-            ) ?: break
+            )
+            if (plan == null) {
+                return if (history.isEmpty()) {
+                    "${config.ownerTitle}, couldn't run AI step (${err ?: "check API key/internet"})."
+                } else {
+                    "${config.ownerTitle}, stopped after ${history.size} steps (${err ?: "done"})."
+                }
+            }
 
             val action = plan.optString("action")
             val speak = plan.optString("speak")
@@ -135,7 +142,11 @@ class AgentLoop(
                 else -> break
             }
         }
-        return "${config.ownerTitle}, I finished executing the steps on screen."
+        return if (history.isEmpty()) {
+            "${config.ownerTitle}, I couldn't perform any step on screen."
+        } else {
+            "${config.ownerTitle}, completed: ${history.takeLast(3).joinToString(", ")}."
+        }
     }
 
     private fun parseProp(name: String): ActionProp = when (name.uppercase()) {
