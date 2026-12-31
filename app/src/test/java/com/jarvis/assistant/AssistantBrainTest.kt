@@ -110,6 +110,18 @@ class AssistantBrainTest {
     fun unsafeOrIllegalRequestsAreRefused() = runTest {
         val result = brain.processCommand("hack account and bypass pin")
         assertFalse(result.needsConfirmation)
+        assertFalse(result.isSuccess)
         assertTrue(result.reply.contains("safe and legal", ignoreCase = true))
+    }
+
+    @Test
+    fun timeAndBatteryWorkOfflineInHindiAndEnglish() = runTest {
+        val timeRes = brain.processCommand("समय क्या हुआ")
+        assertTrue(timeRes.isSuccess)
+        assertTrue(timeRes.reply.contains("It is", ignoreCase = true))
+
+        val batRes = brain.processCommand("बैटरी कितनी है")
+        assertTrue(batRes.isSuccess)
+        assertTrue(batRes.reply.contains("Battery", ignoreCase = true))
     }
 }

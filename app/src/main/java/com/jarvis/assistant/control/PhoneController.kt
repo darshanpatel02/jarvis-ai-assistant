@@ -368,5 +368,37 @@ class PhoneController(private val context: Context) {
 
     fun openWifiSettings() = openSettingScreen(Settings.ACTION_WIFI_SETTINGS, "Wi-Fi")
 
+    fun openCamera(): String {
+        val intent = Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return if (runCatching { context.startActivity(intent) }.isSuccess) {
+            "Opening Camera."
+        } else {
+            openAppByName("camera").second
+        }
+    }
+
+    fun navigateTo(place: String): String {
+        val intent = Intent(
+            Intent.ACTION_VIEW,
+            Uri.parse("google.navigation:q=${Uri.encode(place.trim())}")
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return if (runCatching { context.startActivity(intent) }.isSuccess) {
+            "Starting navigation to $place."
+        } else {
+            webSearch("directions to $place")
+        }
+    }
+
+    fun getBatteryPercent(): String {
+        val bm = context.getSystemService(Context.BATTERY_SERVICE) as android.os.BatteryManager
+        val pct = bm.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        return if (pct in 0..100) "Battery is at $pct percent." else "Battery status unavailable."
+    }
+
+    fun getCurrentTimeAndDate(): String {
+        val fmt = java.text.SimpleDateFormat("h:mm a, EEEE d MMMM", java.util.Locale.getDefault())
+        return "It is ${fmt.format(java.util.Date())}."
+    }
+
     fun accessibility(): AssistantAccessibilityService? = AssistantAccessibilityService.instance
 }

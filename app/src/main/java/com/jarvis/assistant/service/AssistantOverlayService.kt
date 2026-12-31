@@ -486,7 +486,8 @@ class AssistantOverlayService : Service() {
             } else {
                 SoundEffects.playDoneChime()
                 pillConfirmRow?.visibility = View.GONE
-                pillTitle?.text = "✓ ${result.reply}"
+                val prefix = if (result.isSuccess) "✓ " else "⚠ "
+                pillTitle?.text = "$prefix${result.reply}"
                 pillSub?.text = config.language.followUpHint
                 pillSub?.visibility = View.VISIBLE
                 pillControlRow?.visibility = View.VISIBLE

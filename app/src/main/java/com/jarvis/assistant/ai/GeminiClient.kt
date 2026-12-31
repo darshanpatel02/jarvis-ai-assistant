@@ -8,10 +8,14 @@ import org.json.JSONObject
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 
 object GeminiClient {
 
     data class ApiResponse(val text: String?, val errorMessage: String? = null)
+
+    @Volatile
+    private var discoveredGeminiModel: String? = null
 
     suspend fun ask(
         config: AssistantConfig,
@@ -84,77 +88,186 @@ $uiTreeText
         systemInstruction: String,
         userPrompt: String
     ): ApiResponse = withContext(Dispatchers.IO) {
-        val key = config.geminiApiKey
-        if (key.isBlank()) return@withContext ApiResponse(null, "No API key set.")
+        val rawKey = config.geminiApiKey.trim().trim('"', '\'')
+        if (rawKey.isBlank()) return@withContext ApiResponse(null, "No API key set.")
+
+        // Auto-detect provider from key prefix so Groq / OpenRouter / OpenAI keys never hit Gemini 404!
+        val useOpenAiCompat = config.aiProvider == "OPENAI_COMPAT" ||
+            rawKey.startsWith("gsk_") ||
+            rawKey.startsWith("sk-")
 
         return@withContext try {
-            if (config.aiProvider == "OPENAI_COMPAT") {
-                val conn = (URL(config.aiBaseUrl).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                    setRequestProperty("Authorization", "Bearer $key")
-                    connectTimeout = 10_000
-                    readTimeout = 18_000
-                    doOutput = true
+            if (useOpenAiCompat) {
+                val (url, model) = when {
+                    rawKey.startsWith("gsk_") ->
+                        "https://api.groq.com/openai/v1/chat/completions" to "llama-3.3-70b-versatile"
+                    rawKey.startsWith("sk-or-") ->
+                        "https://openrouter.ai/api/v1/chat/completions" to "google/gemini-2.0-flash-001"
+                    config.aiProvider == "OPENAI_COMPAT" ->
+                        config.aiBaseUrl to config.aiModelName
+                    else ->
+                        "https://api.openai.com/v1/chat/completions" to "gpt-4o-mini"
                 }
-                val body = JSONObject().apply {
-                    put("model", config.aiModelName)
-                    put("messages", JSONArray().apply {
-                        put(JSONObject().put("role", "system").put("content", systemInstruction))
-                        put(JSONObject().put("role", "user").put("content", userPrompt))
-                    })
-                    put("temperature", 0.2)
-                }
-                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
-                val code = conn.responseCode
-                if (code in 200..299) {
-                    val json = JSONObject(conn.inputStream.bufferedReader().readText())
-                    val txt = json.optJSONArray("choices")
-                        ?.optJSONObject(0)
-                        ?.optJSONObject("message")
-                        ?.optString("content")
-                        ?.trim()
-                    ApiResponse(txt)
-                } else {
-                    ApiResponse(null, "AI API HTTP $code")
-                }
+                callOpenAiCompat(url, model, rawKey, systemInstruction, userPrompt)
             } else {
-                val endpoint =
-                    "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$key"
-                val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                    connectTimeout = 10_000
-                    readTimeout = 18_000
-                    doOutput = true
-                }
-                val body = JSONObject().apply {
-                    put("contents", JSONArray().apply {
-                        put(JSONObject().apply {
-                            put("parts", JSONArray().apply {
-                                put(JSONObject().put("text", "$systemInstruction\n\n$userPrompt"))
-                            })
-                        })
-                    })
-                }
-                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
-                val code = conn.responseCode
-                if (code in 200..299) {
-                    val json = JSONObject(conn.inputStream.bufferedReader().readText())
-                    val txt = json.optJSONArray("candidates")
-                        ?.optJSONObject(0)
-                        ?.optJSONObject("content")
-                        ?.optJSONArray("parts")
-                        ?.optJSONObject(0)
-                        ?.optString("text")
-                        ?.trim()
-                    ApiResponse(txt)
-                } else {
-                    ApiResponse(null, "Gemini API HTTP $code")
-                }
+                callGeminiWithFallback(rawKey, systemInstruction, userPrompt)
             }
         } catch (e: Exception) {
             ApiResponse(null, "Network error: ${e.message}")
         }
+    }
+
+    private fun callOpenAiCompat(
+        endpoint: String,
+        model: String,
+        key: String,
+        systemInstruction: String,
+        userPrompt: String
+    ): ApiResponse {
+        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            setRequestProperty("Authorization", "Bearer $key")
+            connectTimeout = 10_000
+            readTimeout = 18_000
+            doOutput = true
+        }
+        val body = JSONObject().apply {
+            put("model", model)
+            put("messages", JSONArray().apply {
+                put(JSONObject().put("role", "system").put("content", systemInstruction))
+                put(JSONObject().put("role", "user").put("content", userPrompt))
+            })
+            put("temperature", 0.2)
+        }
+        OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
+        val code = conn.responseCode
+        return if (code in 200..299) {
+            val json = JSONObject(conn.inputStream.bufferedReader().readText())
+            val txt = json.optJSONArray("choices")
+                ?.optJSONObject(0)
+                ?.optJSONObject("message")
+                ?.optString("content")
+                ?.trim()
+            ApiResponse(txt)
+        } else {
+            val errDetail = runCatching { conn.errorStream?.bufferedReader()?.readText()?.take(160) }.getOrNull()
+            ApiResponse(null, "AI API HTTP $code${if (!errDetail.isNullOrBlank()) ": $errDetail" else ""}")
+        }
+    }
+
+    private fun callGeminiWithFallback(
+        key: String,
+        systemInstruction: String,
+        userPrompt: String
+    ): ApiResponse {
+        val encodedKey = URLEncoder.encode(key, "UTF-8")
+        val candidates = linkedSetOf<String>()
+        discoveredGeminiModel?.let { candidates.add(it) }
+        candidates.addAll(
+            listOf(
+                "gemini-2.5-flash",
+                "gemini-2.0-flash",
+                "gemini-flash-latest",
+                "gemini-2.5-flash-lite",
+                "gemini-1.5-flash-latest",
+                "gemini-1.5-flash"
+            )
+        )
+
+        var lastErr = "HTTP 404"
+        for (model in candidates) {
+            val resp = callSingleGeminiModel(model, encodedKey, systemInstruction, userPrompt)
+            if (resp.text != null) {
+                discoveredGeminiModel = model
+                return resp
+            }
+            lastErr = resp.errorMessage ?: "error"
+            if (!lastErr.contains("404")) {
+                return resp
+            }
+        }
+
+        // Dynamic model discovery if all preset aliases returned 404
+        val discovered = discoverAvailableGeminiModel(encodedKey)
+        if (discovered != null) {
+            val resp = callSingleGeminiModel(discovered, encodedKey, systemInstruction, userPrompt)
+            if (resp.text != null) {
+                discoveredGeminiModel = discovered
+                return resp
+            }
+            return resp
+        }
+        return ApiResponse(null, lastErr)
+    }
+
+    private fun callSingleGeminiModel(
+        model: String,
+        encodedKey: String,
+        systemInstruction: String,
+        userPrompt: String
+    ): ApiResponse {
+        val cleanModel = model.removePrefix("models/")
+        val endpoint =
+            "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=$encodedKey"
+        val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            connectTimeout = 10_000
+            readTimeout = 18_000
+            doOutput = true
+        }
+        val body = JSONObject().apply {
+            put("contents", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("parts", JSONArray().apply {
+                        put(JSONObject().put("text", "$systemInstruction\n\n$userPrompt"))
+                    })
+                })
+            })
+        }
+        OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(body.toString()) }
+        val code = conn.responseCode
+        return if (code in 200..299) {
+            val json = JSONObject(conn.inputStream.bufferedReader().readText())
+            val txt = json.optJSONArray("candidates")
+                ?.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts")
+                ?.optJSONObject(0)
+                ?.optString("text")
+                ?.trim()
+            ApiResponse(txt)
+        } else {
+            val errMsg = runCatching {
+                val raw = conn.errorStream?.bufferedReader()?.readText().orEmpty()
+                JSONObject(raw).optJSONObject("error")?.optString("message") ?: raw.take(120)
+            }.getOrNull()
+            ApiResponse(null, "Gemini HTTP $code${if (!errMsg.isNullOrBlank()) ": $errMsg" else ""}")
+        }
+    }
+
+    private fun discoverAvailableGeminiModel(encodedKey: String): String? {
+        return runCatching {
+            val url = "https://generativelanguage.googleapis.com/v1beta/models?key=$encodedKey"
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 8_000
+                readTimeout = 10_000
+            }
+            if (conn.responseCode !in 200..299) return null
+            val json = JSONObject(conn.inputStream.bufferedReader().readText())
+            val models = json.optJSONArray("models") ?: return null
+            var fallbackName: String? = null
+            for (i in 0 until models.length()) {
+                val m = models.optJSONObject(i) ?: continue
+                val methods = m.optJSONArray("supportedGenerationMethods")?.toString().orEmpty()
+                if (!methods.contains("generateContent")) continue
+                val name = m.optString("name").removePrefix("models/")
+                if (name.contains("flash", true)) return name
+                if (fallbackName == null) fallbackName = name
+            }
+            fallbackName
+        }.getOrNull()
     }
 }
